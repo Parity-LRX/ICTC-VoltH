@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ictc-volth"
+version = "0.1.0"
+description = "Constant-potential molecular dynamics with a learned Hamiltonian, charge response and forces"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "PolyForm-Noncommercial-1.0.0 AND MIT" }
+authors = [{ name = "Ruixiang Lin" }]
+dependencies = [
+  "torch>=2.4",
+  "numpy>=1.20",
+  "e3nn>=0.5",
+  "opt-einsum-fx>=0.1.4",
+]
+
+[project.optional-dependencies]
+h0 = [
+  "scipy",
+  "triton>=3.3; platform_system=='Linux'",
+  "ninja",
+]
+md = [
+  "ase>=3.22",
+]
+pme = [
+  "vesin[torch]>=0.6.1,<0.7",
+]
+test = [
+  "pyscf>=2.0",
+  "pytest>=7.0",
+  "scipy",
+  "vesin[torch]>=0.6.1,<0.7",
+]
+
+[project.scripts]
+ictc-volth-train-lock = "ictc_volth.charge_lock.training:main"
+
+[project.urls]
+Repository = "https://github.com/Parity-LRX/ICTC-VoltH"
+Paper = "https://arxiv.org/abs/2612.48838"
+Data = "https://doi.org/10.5281/zenodo.25801941"
+
+[tool.setuptools]
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "LICENSES/*.txt"]
+
+[tool.setuptools.packages.find]
+include = ["ictc_volth*"]
+
+[tool.setuptools.package-data]
+"ictc_volth.charge_lock" = ["d3_reference.npz"]

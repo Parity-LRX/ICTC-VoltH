@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "ICTC-VoltH"
+message: "If you use this software, please cite the paper."
+type: software
+authors:
+  - family-names: Lin
+    given-names: Ruixiang
+repository-code: "https://github.com/Parity-LRX/ICTC-VoltH"
+license: PolyForm-Noncommercial-1.0.0
+preferred-citation:
+  type: article
+  title: "ICTC-VoltH: a unified Hamiltonian network for constant-potential molecular dynamics and electronic structure"
+  authors:
+    - family-names: Lin
+      given-names: Ruixiang
+    - family-names: Xiao
+      given-names: Bojun
+    - family-names: Xia
+      given-names: Guang-Jie
+  year: 2026
+  journal: "arXiv"
+  url: "https://arxiv.org/abs/2612.48838"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.48838"

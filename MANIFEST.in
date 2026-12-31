@@ -1,0 +1,7 @@
+graft docs
+graft examples
+graft LICENSES
+graft scripts
+graft tests
+include LICENSE NOTICE CITATION.cff THIRD_PARTY_NOTICES.md
+global-exclude __pycache__ *.py[cod]

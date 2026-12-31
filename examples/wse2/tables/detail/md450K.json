@@ -1,0 +1,15 @@
+{
+ "id": "md450K",
+ "meta": {
+  "material": "WSe2",
+  "split": "validation",
+  "soc": false,
+  "natoms": 75
+ },
+ "points": [
+  {
+   "state": "z",
+   "point": "inputs/md450K/INPUT"
+  }
+ ]
+}

@@ -1,0 +1,15 @@
+{
+ "id": "md300K",
+ "meta": {
+  "material": "WSe2",
+  "split": "train",
+  "soc": false,
+  "natoms": 75
+ },
+ "points": [
+  {
+   "state": "z",
+   "point": "inputs/md300K/INPUT"
+  }
+ ]
+}
