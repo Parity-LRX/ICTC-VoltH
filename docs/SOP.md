@@ -254,7 +254,7 @@ accordingly:
 
 ```bash
 python -u $CODE/scripts/train_h0.py --root $DATA --materials TiO2_water \
-    --epochs 500 --patience 24 --cooldown 10 --ema 0.35 --warmup-epochs 2.5 --score-every 5 \
+    --epochs 500 --plateau-updates 10000 4000 1000 --warmup-epochs 2.5 --score-every 5 \
     --labels-in memory --out $RUNS/h0
 ```
 
@@ -272,16 +272,18 @@ python -u $CODE/scripts/train_h0.py --root $DATA --materials TiO2_water \
 | `--epochs` | 1000 | see above |
 | `--peak-lr` | 2e-3 2e-3 | peak learning rates of the backbone and the readout head |
 | `--schedule` | plateau | halves the rates when the smoothed validation error stops falling |
-| `--patience` / `--cooldown` / `--ema` | 100 / 40 / 0.1 | in epochs. Shorten them in proportion if there are many frames |
-| `--blocks` | 8192 | at most so many shell blocks per update. The draw is weighted so that its mean is the loss over the full matrix |
+| `--patience` / `--cooldown` / `--ema` | 100 / 40 / 0.1 | the waiting time, the pause after a drop and the smoothing of the plateau rule, in epochs |
+| `--plateau-updates` | off | the same three in updates (`10000 4000 1000`), in place of the options above. Use it if there are many frames: an epoch is then many updates |
+| `--factor` | 0.5 | the factor of each drop. 0.7 is gentler |
+| `--blocks` | 8192 | so many shell blocks per update, or a share of each frame's blocks (`0.04` is 4 %, at least 8192). The draw is weighted so that its mean is the loss over the full matrix |
 | `--labels-in` | gpu | `memory` if the labels do not fit on the GPU. The result is the same |
 | `--holdout` | the validation split | the frames that are held out and scored |
 
 Leave the other options at their defaults. `--norm shared`, `--node-fade 0.8` and `--whole-grids` make the features change smoothly when atoms
 approach or leave. The dynamics needs that to be stable, so do not turn them off.
 
-With f orbitals in the basis, the blocks on the atoms need angular ranks that the network's self loops cannot carry (5 and 6). `--onsite-sums`, on by
-default, takes them from sums over the neighbours. Without f orbitals nothing is added. Checkpoints trained without it keep working, and a resumed run
+With f orbitals in the basis, the blocks on the atoms need angular ranks that the network's self loops cannot carry (5 and 6, with the trunk's default largest degree of 4). `--onsite-sums`, on by
+default, takes them from sums over the neighbours. With that trunk nothing is added without f orbitals. Checkpoints trained without it keep working, and a resumed run
 keeps its checkpoint's setting.
 
 Memory: the label of a directed atom pair takes `4w²` bytes (without SOC) or `32w²` bytes (with SOC). `w` is the same for all atoms: for each l from
@@ -948,17 +950,19 @@ The output of `--help` always has the last word.
 | `--skin` | 0.5 | Å, the messages reach `cutoff + skin` |
 | `--node-fade` | 0.8 | the messages to the atoms fade smoothly from `0.8 × cutoff` on; `off` turns this off |
 | `--whole-grids` / `--no-whole-grids` | on | the radial basis reaches `cutoff + skin` |
-| `--widths` | the network's own | other channel numbers, as JSON: `mid_widths`, `final_node_widths`, `final_edge_widths`, each `{"l,parity": channels}` |
+| `--trunk-lmax` | 4 | largest angular momentum l of the trunk, from 1 to 11: of the bond harmonics and of the features that its updates hand on. What the last edge update gives to the head follows from the orbitals instead; below 4 that update takes as many more harmonics as it needs. Time and memory grow with it. From 6 on `--onsite-sums` has nothing left to add. The lock and the short-range head read its features: they cannot take a higher l from it than this, and the lock needs at least 2 |
+| `--widths` | the network's own | other channel numbers, as JSON: `mid_widths`, `final_node_widths`, `final_edge_widths`, each `{"l,parity": channels}`; a table names all of its carriers: those of the first two follow from `--trunk-lmax`, those of `final_edge_widths` from the orbitals |
 | `--onsite-sums` / `--no-onsite-sums` | on | sums over the neighbours for the on-site ranks the self loops cannot carry |
 | `--onsite-spacing` | 0.5 | Å, the spacing of their Gaussians |
 | `--onsite-rest` | 1 | meV, stop if the on-site labels hold more than this that the network cannot represent |
 | `--score-every` | 25 | epochs between scores and checkpoints |
 | `--loss` | `sampled` | or `full` |
-| `--blocks` | 8192 | shell blocks drawn per update |
+| `--blocks` | 8192 | shell blocks drawn per update: a number, or a share below 1 |
 | `--norm` | `shared` | the normalisation |
 | `--peak-lr` | 2e-3 2e-3 | backbone, readout head |
 | `--schedule` | `plateau` | or `cosine` |
 | `--patience`, `--cooldown` | 100, 40 | plateau, in epochs |
+| `--plateau-updates` | off | plateau: patience, cooldown and memory of the average in updates |
 | `--threshold`, `--ema`, `--factor` | 0.05, 0.1, 0.5 | plateau: what counts as better, weight of the moving average, factor of the rates |
 | `--warmup-epochs` | 10 | a tenth of the total with cosine |
 | `--check-frames` | 5 | frames checked at the start by rotation and inversion |

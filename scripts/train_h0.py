@@ -8,9 +8,10 @@ Nothing about a material is written here: elements, shells per l, orbitals per a
 data. --cutoff is any distance the labels reach: labels that go further are cut there, and the log says how much of H that leaves
 out ('cut' of the 'checks', 'labels' and 'labels_cut' events).
 
-Loss: by default --blocks shell blocks per update, drawn anew each time and weighted so that their mean is the loss over all
-matrix elements within the cutoff (Drawn); --loss full takes them all. The scores always take them all.
-Learning rate: after the warm-up it is halved whenever the smoothed held-out MSE stops falling (Plateau); --schedule cosine
+Loss: by default --blocks shell blocks per update (a number, or a share of each frame's), drawn anew each time and weighted so
+that their mean is the loss over all matrix elements within the cutoff (Drawn); --loss full takes them all. The scores always take them all.
+Learning rate: after the warm-up it is halved whenever the smoothed held-out MSE stops falling (Plateau: in epochs, or
+with --plateau-updates in updates, for sets of many frames; --factor for smaller steps than one half); --schedule cosine
 goes down to the floor by the end instead.
 
 Data (--root, docs/DATA_FORMAT.md): tables/detail/<id>.json 'meta' (material, split, soc), tables/arrays/<id>.npz (x, c,
@@ -22,8 +23,8 @@ The network predicts spinor blocks (local order: all orbitals up, then all down)
 times the identity in spin; the scores then compare the spin-independent part (uu + dd) / 2 with H, and give the
 rest, which a reader drops, as 'spin_rest'.
 
-The blocks on the atoms are decoded from edges without a direction, which hold no carrier above the trunk's largest l; shells
-may need some (with f: ranks 5 and 6). Sums over the neighbours give those (--onsite-sums, on by default;
+The blocks on the atoms are decoded from edges without a direction, which hold no carrier above the trunk's largest l
+(--trunk-lmax); shells may need some (with f and the default, 4: ranks 5 and 6). Sums over the neighbours give those (--onsite-sums, on by default;
 ictc_volth/models/onsite_neighbour_sums.py); which ones follows from the shells, and where none is missing nothing is added.
 The labels' blocks on the atoms are looked at for parts that neither has, as magnetism would give (--onsite-rest).
 
@@ -71,12 +72,13 @@ PEAK, FLOOR = dict(geometry=2.e-3, operator=2.e-3), 1.e-6   # learning rates: ba
 NORM, NODE_FADE, WHOLE_GRIDS = "shared", .8, True           # the network's defaults
 ONSITE = .5                                                 # A, and the spacing of the Gaussians of the on-site neighbour sums
 GRIDS = (128, 64), 8.5                                      # its Gaussians (radial filters, first pair row) up to this distance, A
-BLOCKS = 8192                                               # shell blocks per update of the sampled loss
+BLOCKS = 8192                                               # shell blocks per update of the sampled loss; the least that a share draws
 WARMUP, CLIP = .1, 10.
 AO = "abacus-signed-real-v2"                                # sign convention of the ABACUS orbitals in the labels
 SPLITS = ("train", "validation")
 LMAX = 3                                                    # the network's shells: s, p, d, f
 TABLES = ("mid_widths", "final_node_widths", "final_edge_widths")                     # what --widths may set
+TRUNK_LMAX = 4                                              # the registered trunk's largest l (--trunk-lmax)
 DATA = "abacus-local-8-v1"                                  # version of the operators8 files
 TOL, SHAKE = 1.e-4, .1                                      # relative error of a frame that transforms rightly; A
 MOVES = dict(rotation=((.5, .3, .7), False), inversion=((0., 0., 0.), True))          # axis times angle, inverted or not
@@ -290,10 +292,11 @@ def channel_tables(widths):
 
 
 def network_spec(layout, cutoff=8., skin=.5, tier="full", norm=NORM, threads=4, node_fade=NODE_FADE, whole_grids=WHOLE_GRIDS, widths=None,
-                 onsite_sums=ONSITE):
+                 onsite_sums=ONSITE, trunk_lmax=TRUNK_LMAX):
     """What the network is built from. model_config: the entries in which it differs from the registered configuration (so none of
     the options that are off: the networks of before them have none). onsite_sums: spacing of the Gaussians (A) of the sums over the
-    neighbours that give the blocks on the atoms what the trunk's self loops cannot hold; None: none."""
+    neighbours that give the blocks on the atoms what the trunk's self loops cannot hold; None: none. trunk_lmax: the largest l of
+    the trunk's bond harmonics and features."""
     more, contract = {}, "authoritative-parity"
     if node_fade is not None:
         more["ictd_fusion_node_message_transition_fraction"] = float(node_fade)
@@ -303,6 +306,11 @@ def network_spec(layout, cutoff=8., skin=.5, tier="full", norm=NORM, threads=4, 
         if count != GRIDS[0]:                               # the layout that takes other numbers
             contract = "scalable"
             more.update(radial_basis=count[0], ictd_fusion_distance_basis=count[1])
+    if isinstance(trunk_lmax, bool) or int(trunk_lmax) != trunk_lmax or not 1 <= trunk_lmax <= 11:
+        raise ValueError(f"trunk_lmax: a whole number from 1 to 11, not {trunk_lmax!r}")
+    if trunk_lmax != TRUNK_LMAX:
+        contract = "scalable"
+        more["backbone_max_l"] = int(trunk_lmax)
     if widths is not None:                                  # channels other than the registered ones
         contract, tables = "scalable", channel_tables(widths)
         more["reference_layout_width_overrides"] = tables
@@ -336,6 +344,9 @@ def build(A, spec, device, seed):
                        capacity_tier=spec["tier"], layout_contract=spec["layout"])
         cfg.update(spec["model_config"], equivariant_norm=spec["norm"])
         decoder = A.decoder(**cfg)
+        asked, has = cfg.get("backbone_max_l") or TRUNK_LMAX, getattr(decoder.backbone, "backbone_max_l", TRUNK_LMAX)
+        if has != asked:
+            raise RuntimeError(f"{A.name} made a trunk of largest l {has}, not {asked}: code from before it could be chosen")
         A.cast(decoder, torch.float32, device=device)
         heads = A.readouts(decoder, rank=4, hidden=64, train_anchor_decoder=True, feature_source="private",
                            standalone_response=True, baseline_rank=0, new_mode_seed=.1, fuse_anchor_decode=True,
@@ -676,9 +687,25 @@ class Frame:
         return dict(zip(self.classes, S.cpu(), strict=True))
 
 
+def number_or_share(text):
+    """--blocks: a whole number from 1, or a share of a frame's blocks between 0 and 1 (1 is the number)."""
+    v = float(text)
+    if 0 < v < 1:
+        return v
+    if v >= 1 and v.is_integer():
+        return int(v)
+    raise argparse.ArgumentTypeError(f"{text}: a whole number from 1, or a share between 0 and 1")
+
+
+def how_many(blocks, count, least=0):
+    """How many of a frame's `count` shell blocks an update draws: `blocks`, or as a share (below 1) at least BLOCKS and what the
+    frame needs (`least`); never more than there are."""
+    return min(max(BLOCKS, least, math.ceil(blocks * count - 1e-6)) if blocks < 1 else int(blocks), count)
+
+
 class Drawn:
     """A frame by the map (BlockMap) that has read all its kinds of blocks. score() takes all blocks, as Frame's does; loss()
-    takes `blocks` shell blocks (None: a frame that is never trained on), drawn anew for every number: strata (row l,
+    takes how_many() shell blocks (None: a frame that is never trained on), drawn anew for every number: strata (row l,
     column l, same atom or not) with places in proportion to their sizes and at least one each; the blocks of one shell with
     itself on an atom always. Every block counts by (size of its stratum) / (places), so the mean over the draws is the
     full loss.
@@ -720,7 +747,7 @@ class Drawn:
             raise RuntimeError(f"{self.key}: the shell blocks are not all elements of the label")
         total, fixed = sum(map(len, pools.values())), sum(map(len, always.values()))
         self.count, quota = total + fixed, dict.fromkeys(pools, 0)
-        self.blocks = 0 if blocks is None else min(int(blocks), self.count)
+        self.blocks = 0 if blocks is None else how_many(blocks, self.count, fixed + len(pools))
         if blocks is not None:
             room = self.blocks - fixed
             if room < len(pools):
@@ -984,6 +1011,14 @@ class Plateau:
             s["scale"], s["rest"], s["bad"] = s["scale"] * r["factor"], r["cooldown"], 0
 
 
+def in_epochs(updates, n):
+    """The rule's patience, cooldown and ema for epochs of n updates: --plateau-updates, the first two and the memory (1 / e) of the
+    moving average in updates. A set of any size is then treated alike, but that the rule is asked at the end of an epoch. The rates
+    fall once `patience` updates have brought nothing better (Plateau: after more than its number of epochs)."""
+    patience, cooldown, memory = updates
+    return dict(patience=max(0, math.ceil(patience / n) - 1), cooldown=math.ceil(cooldown / n), ema=-math.expm1(-n / memory))
+
+
 def lr_of(step, peak, total, warm, scale=None):
     """Update `step` of 1..total: linear from the floor to the peak at `warm`, then peak * scale (plateau), not below the
     floor, or a cosine back to the floor (scale None)."""
@@ -1087,9 +1122,16 @@ def main(argv=None):
     p.add_argument("--whole-grids", action=argparse.BooleanOptionalAction, default=WHOLE_GRIDS,
                    help="the Gaussians of the distance reach cutoff + skin, with one spacing at every cutoff; without: 128 to the "
                         "cutoff and 64 to 6 A")
+    p.add_argument("--trunk-lmax", type=int, default=TRUNK_LMAX, metavar="L",
+                   help="largest l of the trunk, from 1 to 11 (as far as the coupling tables go): of the bond harmonics and of the features that "
+                        "its updates hand on (default %(default)s). What the last edge update gives to the head follows from the orbitals "
+                        "instead; below 4 that update takes as many more harmonics as it needs. Time and memory grow with it. In the blocks on "
+                        "the atoms the sums over the neighbours (--onsite-sums) give the ranks above it, of natural parity; with f shells none "
+                        "is left from 6 on. A run that goes on needs the same one again")
     p.add_argument("--widths", type=json.loads, metavar="JSON",
                    help='channels of the trunk other than the registered ones, by table and carrier (l,parity): {"mid_widths": {"0,1": 96, '
-                        '"1,-1": 48, ...}, "final_node_widths": {...}, "final_edge_widths": {...}}; the carriers themselves are fixed')
+                        '"1,-1": 48, ...}, "final_node_widths": {...}, "final_edge_widths": {...}}; a table names all its carriers: '
+                        'those of the first two follow from --trunk-lmax, those of the last from the orbitals')
     p.add_argument("--onsite-sums", action=argparse.BooleanOptionalAction, default=None,
                    help="sums over the neighbours for the parts of the blocks on the atoms that the trunk's self loops cannot hold "
                         "(ranks above its largest l: with f shells 5 and 6); nothing is added where nothing is missing. Default: on; with "
@@ -1100,16 +1142,22 @@ def main(argv=None):
     p.add_argument("--score-every", type=int, default=25, help="epochs between scores and checkpoints")
     p.add_argument("--loss", choices=("sampled", "full"), default="sampled",
                    help="sampled: --blocks shell blocks per update, drawn in strata, weighted so that their mean is the full one")
-    p.add_argument("--blocks", type=int, default=BLOCKS, help="shell blocks per update of the sampled loss")
+    p.add_argument("--blocks", type=number_or_share, default=BLOCKS, metavar="N|SHARE",
+                   help=f"shell blocks per update of the sampled loss: a number, or a share of each frame's blocks (.04: 4 %%), but at "
+                        f"least {BLOCKS}, and all if there are fewer")
     p.add_argument("--norm", default=NORM, help="the network's norm: shared (one RMS per row; the default), hybrid, per-l or graph")
     p.add_argument("--peak-lr", type=float, nargs=2, default=list(PEAK.values()), metavar=("BACKBONE", "HEAD"),
                    help="learning rates after the warm-up: backbone with its direct head, residual head")
     p.add_argument("--schedule", choices=("plateau", "cosine"), default="plateau",
-                   help="after the warm-up: halve the rates when the smoothed held-out MSE stops falling, or a cosine to the floor")
-    p.add_argument("--patience", type=int, default=100, help="plateau: epochs without a better smoothed loss before the rates fall")
-    p.add_argument("--cooldown", type=int, default=40, help="plateau: epochs not counted after that")
+                   help="after the warm-up: lower the rates (--factor) when the smoothed held-out MSE stops falling, or a cosine to the floor")
+    p.add_argument("--patience", type=int, help="plateau: epochs without a better smoothed loss before the rates fall (default 100)")
+    p.add_argument("--cooldown", type=int, help="plateau: epochs not counted after that (default 40)")
     p.add_argument("--threshold", type=float, default=.05, help="plateau: part of the best loss that counts as better")
-    p.add_argument("--ema", type=float, default=.1, help="plateau: weight of the newest epoch in the moving average")
+    p.add_argument("--ema", type=float, help="plateau: weight of the newest epoch in the moving average (default .1)")
+    p.add_argument("--plateau-updates", type=int, nargs=3, metavar=("PATIENCE", "COOLDOWN", "MEMORY"),
+                   help="plateau: in place of --patience, --cooldown and --ema the same in updates, whatever the number of training "
+                        "frames (the rule is asked at the end of an epoch); MEMORY: in which the moving average forgets all but 1 / e. "
+                        "10000 4000 1000 is about the default with 100 frames")
     p.add_argument("--factor", type=float, default=.5, help="plateau: the rates' factor")
     p.add_argument("--warmup-epochs", type=float, help="default: 10 (plateau), a tenth of --epochs (cosine)")
     p.add_argument("--check-frames", type=int, default=5, help="frames whose prediction is checked at the start, by the decoder and by rotating them, "
@@ -1126,10 +1174,16 @@ def main(argv=None):
     a = p.parse_args(argv)
     if min(a.epochs, a.score_every, 1 if a.stop_after is None else a.stop_after) < 1:
         p.error("--epochs, --score-every and --stop-after are at least 1")
-    if min(a.blocks, a.check_frames) < 1 or min(a.peak_lr) <= 0 or not (a.onsite_spacing is None or a.onsite_spacing > 0):
-        p.error("--blocks and --check-frames are at least 1, --peak-lr and --onsite-spacing above 0")
+    if a.check_frames < 1 or min(a.peak_lr) <= 0 or not (a.onsite_spacing is None or a.onsite_spacing > 0):
+        p.error("--check-frames is at least 1, --peak-lr and --onsite-spacing above 0")
     if a.onsite_sums is False and a.onsite_spacing is not None:
         p.error("--onsite-spacing does nothing with --no-onsite-sums")
+    if a.plateau_updates is not None:
+        if a.schedule != "plateau" or any(v is not None for v in (a.patience, a.cooldown, a.ema)):
+            p.error("--plateau-updates is for --schedule plateau, in place of --patience, --cooldown and --ema")
+        if a.plateau_updates[0] < 0 or a.plateau_updates[1] < 0 or a.plateau_updates[2] < 1:
+            p.error("--plateau-updates: PATIENCE and COOLDOWN from 0, MEMORY from 1")
+    a.patience, a.cooldown, a.ema = (d if v is None else v for v, d in ((a.patience, 100), (a.cooldown, 40), (a.ema, .1)))
     if (not (0. < a.ema <= 1. and 0. < a.factor < 1. and 0. <= a.threshold < 1.)
             or min(a.patience, a.cooldown, a.warmup_epochs or 0.) < 0):
         p.error("0 < --ema <= 1, 0 < --factor < 1, 0 <= --threshold < 1; --patience, --cooldown, --warmup-epochs from 0")
@@ -1168,7 +1222,7 @@ def main(argv=None):
     if a.onsite_spacing is None:
         a.onsite_spacing = sums["spacing_A"] if sums else ONSITE
     spec, peak = network_spec(layout, a.cutoff, a.skin, norm=a.norm, node_fade=a.node_fade, whole_grids=a.whole_grids, widths=a.widths,
-                              onsite_sums=a.onsite_spacing if a.onsite_sums else None), dict(zip(PEAK, a.peak_lr))
+                              onsite_sums=a.onsite_spacing if a.onsite_sums else None, trunk_lmax=a.trunk_lmax), dict(zip(PEAK, a.peak_lr))
     plateau = Plateau(a.factor, a.patience, a.cooldown, a.threshold, a.ema) if a.schedule == "plateau" else None
     fast = dev.type == "cuda" and A.hp is not None and not a.plain
     why = None if fast else "--plain" if a.plain else "no GPU" if dev.type != "cuda" else f"{A.name} has none"
@@ -1188,7 +1242,8 @@ def main(argv=None):
                     keep_symmetric=a.keep_symmetric, species=layout.species,
                     shells={str(z): s for z, s in layout.shells.items()}, soc=next(iter(seen.values()))[1], training_charge=0.,
                     seed=a.seed, epochs=a.epochs, updates=total, warmup_updates=0 if a.warmup_epochs == 0 else max(2, round(warm)),
-                    schedule=dict(name=a.schedule, **(plateau.rule if plateau else {})),
+                    schedule=dict(dict(name=a.schedule, **(plateau.rule if plateau else {})),
+                                  **(in_epochs(a.plateau_updates, len(ids)) if a.plateau_updates else {})),
                     optimizer="AdamW", weight_decay=0., fused=dev.type == "cuda", clip=CLIP, peak_lr=peak, floor_lr=FLOOR,
                     loss=a.loss, loss_scale_eV=SCALE, score_every=a.score_every, fast_kernels=fast, package=A.name,
                     **(dict(blocks=a.blocks, sampler="strata-1", numpy=np.__version__) if a.loss == "sampled" else {}),
@@ -1318,6 +1373,8 @@ def main(argv=None):
              if held and not man["holdout_ids"] else None)
     train, held, total, warm = (man[k] for k in ("structure_ids", "holdout_ids", "updates", "warmup_updates"))
     n, limit = len(train), total if a.stop_after is None else min(a.stop_after, total)
+    if plateau:
+        plateau.rule = {k: v for k, v in man["schedule"].items() if k != "name"}
     if sums is not None and st is None:                     # of the frames trained on, those with exact symmetries left out
         with torch.no_grad():
             for w in sums.weights.values():

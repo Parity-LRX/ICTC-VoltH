@@ -155,7 +155,9 @@ def configure_eager_hp(
     hand-written EMA), or by fused optimizer steps before freezing them.
 
     By default only tensor products up to rank 5 use bond frames. Set
-    frame_max_rank=7 to include the final edge layer of Reference-f.
+    frame_max_rank=7 to include the final edge layer of Reference-f, and the
+    layers of a trunk of largest degree 6 or 7 (backbone_max_l); beyond that
+    the conventional CG banks serve all ranks.
     """
     from .mpnn_hamiltonian import (
         ICTDDeepHReferenceBackbone, ICTDFullO3FusionBackbone, _ReferenceSeparateWeightTP,
@@ -190,7 +192,7 @@ def configure_eager_hp(
     }
     frame_lmax = None
     if use_banked and (bond_frame or bond_frame_training or bond_frame_geometry):
-        if backbone.backbone_max_l <= 5:
+        if backbone.backbone_max_l <= frame_max_rank:
             frame_lmax = max((rank for rank in ranks.values() if rank <= frame_max_rank), default=None)
     backbone._hp_bond_frame_lmax = frame_lmax if bond_frame else None
     backbone._hp_training_frame_lmax = frame_lmax if bond_frame_training else None

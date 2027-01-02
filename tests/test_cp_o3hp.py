@@ -75,7 +75,7 @@ def test_cp_hp_detects_inconsistent_equal_rank_maps_after_buffer_replacement():
     assert not audit_eager_hp_basis(tp)["fallback"]
 
 
-def _graph(device, dtype, edges, *, geometry=True, frame_rank=3, directional=False):
+def _graph(device, dtype, edges, *, geometry=True, frame_rank=3, directional=False, trunk=4):
     rng = torch.Generator(device=device).manual_seed(212)
     node_widths = {(0, 1): 4, (1, -1): 2, (1, 1): 3, (2, 1): 3}
     edge_widths = {(0, 1): 4, (1, -1): 3, (2, 1): 4}
@@ -83,8 +83,12 @@ def _graph(device, dtype, edges, *, geometry=True, frame_rank=3, directional=Fal
     if frame_rank == 7:
         node_widths[(4, 1)] = 2
         output_widths.update({(6, 1): 2, (6, -1): 3, (7, 1): 2})
+    if trunk > 4:                                            # the layers of a trunk of larger degree
+        node_widths.update({(5, -1): 2, (5, 1): 1, (6, 1): 2})
+        edge_widths.update({(5, -1): 1, (6, 1): 2})
+        output_widths.update({(4, -1): 1, (5, -1): 2, (5, 1): 2})
     conv = _ReferenceEquiConv(
-        [node_widths, node_widths, edge_widths], output_widths, radial_basis=8,
+        [node_widths, node_widths, edge_widths], output_widths, radial_basis=8, bond_lmax=trunk,
     ).to(device=device, dtype=dtype)
 
     def random(*sizes):
@@ -114,7 +118,7 @@ def _graph(device, dtype, edges, *, geometry=True, frame_rank=3, directional=Fal
         later = (row >= edges // 4) & (src == dst)  # self edges in the first tiles only
         dst[later] = (dst[later] + 1) % 19
     radial_scale = torch.arange(1, 9, dtype=dtype, device=device)
-    scales = tuple(math.sqrt(math.prod(range(1, 2 * l + 2, 2))) for l in range(5))
+    scales = tuple(math.sqrt(math.prod(range(1, 2 * l + 2, 2))) for l in range(trunk + 1))
     probe = random(*x.shape)
     dual = {
         key: random(edges, width, 2 * key[0] + 1)
@@ -223,8 +227,28 @@ def test_cp_hp_paths_keep_live_weights_and_gradients(hp_cuda, path):
         torch.testing.assert_close(run(path), run("base"), atol=3.e-5, rtol=3.e-5)
 
 
-def test_cp_hp_rank_seven_output(hp_cuda):
-    conv, run = _graph("cuda", torch.float32, 2063, geometry=False, frame_rank=7)
+@pytest.mark.parametrize("path", ["banked", "geometry", "banked_geometry"])
+def test_cp_hp_paths_of_a_larger_trunk(hp_cuda, path):
+    _, run = _graph("cuda", torch.float32, 2063, geometry=path != "banked", frame_rank=7, trunk=6)
+    torch.testing.assert_close(run(path), run("base"), atol=3.e-5, rtol=3.e-5)
+
+
+@pytest.mark.parametrize("degree, last, frames", [(2, 6, True), (3, 5, True), (5, 5, True), (6, 6, True), (8, 8, False)])
+def test_cp_hp_trunk_degrees(degree, last, frames):
+    net = ICTDDeepHReferenceBackbone(
+        hidden_dim=32, num_layers=3, radial_basis=128, cutoff=8., max_atomic_number=83, max_geometric_l=7,
+        species_list=[52, 83], smooth_cutoff=True, cutoff_mode="full-aij", environment_skin_angstrom=.5,
+        layout_contract="scalable", backbone_max_l=degree,
+    )
+    tps = [layer.conv.tp for layer in (*net.node_updates, *net.edge_updates)]
+    assert [tp.bond_lmax for tp in tps] == [degree] * 5 + [last]
+    assert not configure_eager_hp(net, frame_max_rank=7)     # no GPU: nothing is on, but what could be is known
+    assert [tp._hp_frame_eligible for tp in tps] == [frames] * 6
+
+
+@pytest.mark.parametrize("trunk", [4, 6])
+def test_cp_hp_rank_seven_output(hp_cuda, trunk):
+    conv, run = _graph("cuda", torch.float32, 2063, geometry=False, frame_rank=7, trunk=trunk)
     with eager_hp_trace() as trace:
         actual = run("frame", with_second=False)
     assert trace["bond_frame_training"] == 1
@@ -276,8 +300,8 @@ def test_cp_hp_fused_adamw_eval_sees_live_parameters(hp_cuda, refreeze):
     assert conv.tp._training_frame_plan[2] is layout
 
 
-@pytest.mark.parametrize("rank", [3, 7])
-def test_cp_hp_frozen_frame_coordinate_adjoint(hp_cuda, monkeypatch, rank):
+@pytest.mark.parametrize("rank, trunk", [(3, 4), (7, 4), (7, 6)])
+def test_cp_hp_frozen_frame_coordinate_adjoint(hp_cuda, monkeypatch, rank, trunk):
     from ictc_volth.models import _bond_frame_geometry
 
     # Force multiple tiles with differing numbers of zero bonds.
@@ -290,7 +314,7 @@ def test_cp_hp_frozen_frame_coordinate_adjoint(hp_cuda, monkeypatch, rank):
             yield tile
 
     monkeypatch.setattr(_bond_frame_geometry, "_tiles", spy)
-    conv, run = _graph("cuda", torch.float32, 2063, frame_rank=rank, directional=True)
+    conv, run = _graph("cuda", torch.float32, 2063, frame_rank=rank, directional=True, trunk=trunk)
     conv.eval().tp.requires_grad_(False)
     for second, partial in ((False, False), (False, True), (True, False)):
         expected = run("base", with_second=second, partial=partial)

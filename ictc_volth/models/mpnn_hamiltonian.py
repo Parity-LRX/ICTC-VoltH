@@ -4917,11 +4917,13 @@ class _ReferenceEquiConv(nn.Module):
         input_stream_widths: List[Dict[Carrier, int]],
         output_widths: Dict[Carrier, int],
         radial_basis: int,
+        *,
+        bond_lmax: int = 4,
     ) -> None:
         super().__init__()
         self.output_widths = dict(output_widths)
         self.tp = _ReferenceSeparateWeightTP(
-            input_stream_widths, output_widths, bond_lmax=4,
+            input_stream_widths, output_widths, bond_lmax=bond_lmax,
         )
         self.radial_slices: Dict[Carrier, slice] = {}
         offset = 0
@@ -4994,6 +4996,7 @@ class _ReferenceNodeUpdate(nn.Module):
         edge_in: Dict[Carrier, int],
         node_out: Dict[Carrier, int],
         equivariant_norm: str,
+        bond_lmax: int = 4,
     ) -> None:
         super().__init__()
         self.node_in = dict(node_in)
@@ -5006,6 +5009,7 @@ class _ReferenceNodeUpdate(nn.Module):
             [self.node_in, self.node_in, self.edge_in],
             self.node_out,
             radial_basis,
+            bond_lmax=bond_lmax,
         )
         self.post = _ReferenceCarrierLinear(
             self.node_out, self.node_out, bias_0e=True,
@@ -5155,6 +5159,7 @@ class _ReferenceEdgeUpdate(nn.Module):
         edge_in: Dict[Carrier, int],
         edge_out: Dict[Carrier, int],
         equivariant_norm: str,
+        bond_lmax: int = 4,
     ) -> None:
         super().__init__()
         self.node_in = dict(node_in)
@@ -5167,6 +5172,7 @@ class _ReferenceEdgeUpdate(nn.Module):
             [self.node_in, self.node_in, self.edge_in],
             self.edge_out,
             radial_basis,
+            bond_lmax=bond_lmax,
         )
         self.post = _ReferenceCarrierLinear(
             self.edge_out, self.edge_out, bias_0e=True,
@@ -5301,7 +5307,19 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
     the legacy uniform-width Pure-U/fusion modules, so its parameter count is
     the actual reference topology rather than the reference plus dead legacy
     banks.  No old checkpoint compatibility is attempted.
+
+    ``backbone_max_l``: the largest degree L of the trunk, one for the bond
+    harmonics, the atoms' and the edges' features.  DeepH's is 4, the default
+    and the only one of the ``authoritative-parity`` layout; ``carrier_tables``
+    gives the tables of any other, from 1 to 11.  The final edge carriers are
+    what the operator head reads: they follow from the orbitals, not from L.
+    Where products with harmonics up to L cannot fill all of them (f shells
+    and L < 4, d shells and L < 3) the last edge update alone takes more
+    harmonics, as many as it needs (``final_edge_bond_lmax``).
     """
+
+    REGISTERED_MAX_L = 4
+    HIGHEST_MAX_L = 11          # e3nn's harmonics, which the coupling tables are made with, end there
 
     MID_WIDTHS: Dict[Carrier, int] = {
         (0, 1): 64,
@@ -5350,6 +5368,61 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
         (7, 1): 2,
     }
 
+    @classmethod
+    def carrier_tables(
+        cls, max_l: int = REGISTERED_MAX_L, *, f_shells: bool = True,
+    ) -> Tuple[Dict[Carrier, int], Dict[Carrier, int], Dict[Carrier, int]]:
+        """Carriers and default widths of a trunk of largest degree ``max_l``:
+        (between the updates, last atom update, last edge update).
+
+        At the registered degree they are the tables above, in their order
+        (the order of the parameters).  Any other degree has the same
+        pattern: natural carriers (l, (-1)^l) up to max_l everywhere, and in
+        the last atom update opposite ones, which the head's unnatural
+        carriers are made from, (1, +1) and with f shells all below max_l.
+        The widths go on as they fall up to 4, by pairs of l: 64, 32, 16, 8,
+        8, 4, 4, 2, 2, 1; an opposite carrier has those of its l.
+        """
+
+        max_l, last = int(max_l), cls.REGISTERED_MAX_L
+
+        def width(l):
+            if l <= last:
+                return cls.MID_WIDTHS[(l, (-1) ** l)]
+            return max(1, cls.MID_WIDTHS[(last, 1)] >> ((l - last + 1) // 2))
+
+        mid = {(l, (-1) ** l): width(l) for l in range(max_l + 1)}
+        top = max(max_l, 2) if f_shells else 2
+        node = {**mid, **{(l, -((-1) ** l)): width(l) for l in range(1, top)}}
+        edge = cls.F_EXTENSION_FINAL_EDGE_WIDTHS if f_shells else cls.FINAL_EDGE_WIDTHS
+        return mid, node, dict(edge)
+
+    @staticmethod
+    def _dead_carriers(
+        node_updates, edge_updates, max_l: int, final_edge_max_l: int,
+    ) -> List[Carrier]:
+        """Carriers of the updates' tables that no product with bond harmonics
+        up to ``max_l`` (``final_edge_max_l`` in the last edge update) can
+        fill: they would stay zero for every weight."""
+
+        def made(held, out, top):
+            return {
+                (l, p) for l, p in out
+                if any(
+                    p == q * (-1) ** j and abs(k - j) <= l <= k + j
+                    for k, q in held for j in range(int(top) + 1)
+                )
+            }
+
+        node, edge, dead = {(0, 1)}, {(0, 1)}, []
+        tops = [max_l] * (len(edge_updates) - 1) + [final_edge_max_l]
+        for node_out, edge_out, top in zip(node_updates, edge_updates, tops):
+            node = made(node | edge, node_out, max_l)
+            dead += sorted(set(node_out) - node)
+            edge = made(node | edge, edge_out, top)
+            dead += sorted(set(edge_out) - edge)
+        return dead
+
     @staticmethod
     def _validated_width_override(
         override: Optional[Mapping[Any, int]],
@@ -5373,8 +5446,9 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
         if keys != expected:
             raise ValueError(
                 f"{name} must carry exactly the authoritative carrier set "
-                f"{sorted(expected)}; got {sorted(keys)}. The carrier set is "
-                "the parity-complete operator boundary and cannot change."
+                f"{sorted(expected)}; got {sorted(keys)}. The carriers follow "
+                "from the trunk's degree (the last edge update's from the orbitals), "
+                "not from the widths."
             )
         validated: Dict[Carrier, int] = {}
         for (l, p), width in override.items():
@@ -5414,6 +5488,7 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
         mid_widths: Optional[Mapping[Any, int]] = None,
         final_node_widths_override: Optional[Mapping[Any, int]] = None,
         final_edge_widths_override: Optional[Mapping[Any, int]] = None,
+        backbone_max_l: Optional[int] = None,
         **_unused: Any,
     ) -> None:
         nn.Module.__init__(self)
@@ -5422,14 +5497,24 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
         # basis, interface multiplicities).  ``scalable`` keeps every
         # physics- and structure-bearing constraint (three interaction
         # blocks, harmonic angular basis, head lmax in {5, 7},
-        # parity-complete carrier sets) but lets channel widths and the
-        # numbers of Gaussians be tuned by the caller.
+        # parity-complete carrier sets) but lets channel widths, the numbers
+        # of Gaussians and the trunk's largest degree be set by the caller.
         contract = str(layout_contract).strip().lower()
         if contract not in {"authoritative-parity", "scalable"}:
             raise ValueError(
                 "layout_contract must be 'authoritative-parity' or 'scalable'"
             )
         self.layout_contract = contract
+        degree = self.REGISTERED_MAX_L if backbone_max_l is None else backbone_max_l
+        if (
+            isinstance(degree, bool) or int(degree) != degree
+            or not 1 <= degree <= self.HIGHEST_MAX_L
+        ):
+            raise ValueError(
+                "backbone_max_l must be a whole number from 1 to "
+                f"{self.HIGHEST_MAX_L}, got {backbone_max_l}"
+            )
+        self.backbone_max_l = int(degree)
         if int(num_interaction) != 3 or int(num_layers) != 3:
             raise ValueError(
                 "DeepH reference layout requires exactly three blocks "
@@ -5444,6 +5529,12 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
                 raise ValueError(
                     "the authoritative-parity layout contract forbids "
                     "width overrides"
+                )
+            if self.backbone_max_l != self.REGISTERED_MAX_L:
+                raise ValueError(
+                    "the authoritative-parity layout contract has "
+                    f"backbone_max_l={self.REGISTERED_MAX_L}, got "
+                    f"{self.backbone_max_l}"
                 )
             if int(radial_basis) != 128 or str(radial_basis_type) != "gaussian":
                 raise ValueError(
@@ -5481,33 +5572,27 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
         self.reference_f_extension = int(max_geometric_l) == 7
         if not math.isfinite(float(cutoff)) or float(cutoff) <= 0.0:
             raise ValueError(f"cutoff must be finite and positive, got {cutoff}")
-        authoritative_edge_widths = (
-            self.F_EXTENSION_FINAL_EDGE_WIDTHS
-            if self.reference_f_extension
-            else self.FINAL_EDGE_WIDTHS
+        mid_table, final_node_table, final_edge_table = self.carrier_tables(
+            self.backbone_max_l, f_shells=self.reference_f_extension,
         )
         self.final_edge_widths = dict(
             self._validated_width_override(
                 final_edge_widths_override,
-                authoritative_edge_widths,
+                final_edge_table,
                 name="final_edge_widths_override",
             )
         )
         self.mid_widths_effective = dict(
             self._validated_width_override(
                 mid_widths,
-                self.MID_WIDTHS,
+                mid_table,
                 name="mid_widths",
             )
         )
         self.final_node_widths_effective = dict(
             self._validated_width_override(
                 final_node_widths_override,
-                (
-                    self.F_EXTENSION_FINAL_NODE_WIDTHS
-                    if self.reference_f_extension
-                    else self.FINAL_NODE_WIDTHS
-                ),
+                final_node_table,
                 name="final_node_widths_override",
             )
         )
@@ -5548,7 +5633,6 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
             )
         self.max_atomic_number = int(max_atomic_number)
         self.max_geometric_l = int(max_geometric_l)
-        self.backbone_max_l = 4
         self.num_interaction = 3
         self.equivariant_norm = str(equivariant_norm)
         self.reference_early_opposite_l1 = bool(reference_early_opposite_l1)
@@ -5630,6 +5714,25 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
         # an additional 1/sqrt(num_species) factor compared with a bare
         # nn.Embedding lookup.
         self.embedding_scale = 1.0 / math.sqrt(float(self.num_elements))
+        # The smallest degree, from the trunk's own on, with which the last
+        # edge update can fill every carrier it has.
+        tables = (
+            [self.mid_widths_effective] * 2 + [self.final_node_widths_effective],
+            [self.mid_widths_effective] * 2 + [self.final_edge_widths],
+        )
+        enough = [
+            top for top in range(
+                self.backbone_max_l, self.backbone_max_l + self.max_geometric_l + 1,
+            )
+            if not self._dead_carriers(*tables, self.backbone_max_l, top)
+        ]
+        if not enough:
+            raise ValueError(
+                f"with backbone_max_l={self.backbone_max_l} nothing can fill "
+                "the carriers (l, parity) "
+                f"{self._dead_carriers(*tables, self.backbone_max_l, self.backbone_max_l)}"
+            )
+        self.final_edge_bond_lmax = enough[0]
         # ``harmonic_values`` is Gaussian-orthonormal in the ICTC polynomial
         # basis.  Restricted to the unit sphere its per-component variance is
         # 1/(2l+1)!!.  DeepH's SphericalHarmonics uses component
@@ -5639,7 +5742,7 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
         # though it does not change equivariance or representation rank.
         self.bond_component_scales = tuple(
             math.sqrt(float(math.prod(range(1, 2 * l + 2, 2))))
-            for l in range(5)
+            for l in range(self.final_edge_bond_lmax + 1)
         )
         # DeepH's two GaussianBasis instances use trainable=False.  Keep both
         # grids fixed in the reference path; allowing their offsets/widths to
@@ -5707,6 +5810,7 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
                     edge_in=edge_widths[i],
                     node_out=node_outputs[i],
                     equivariant_norm=self.equivariant_norm,
+                    bond_lmax=self.backbone_max_l,
                 )
                 for i in range(3)
             ]
@@ -5720,6 +5824,9 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
                     edge_in=edge_widths[i],
                     edge_out=edge_outputs[i],
                     equivariant_norm=self.equivariant_norm,
+                    bond_lmax=(
+                        self.final_edge_bond_lmax if i == 2 else self.backbone_max_l
+                    ),
                 )
                 for i in range(3)
             ]
@@ -5790,7 +5897,10 @@ class ICTDDeepHReferenceBackbone(ICTDFusionGeometryBackbone):
             )
         )
         bond: Dict[int, torch.Tensor] = {}
-        for l in range(5):
+        for l in range((
+            self.backbone_max_l if bool(node_invariants_only)
+            else self.final_edge_bond_lmax
+        ) + 1):
             harmonic = (
                 float(self.bond_component_scales[l])
                 * _bond_harmonic_values(
@@ -10126,6 +10236,12 @@ class DoubleCoverHamiltonianMPNN(nn.Module):
             raise ValueError(
                 "operator_mp_residual_scale must be non-negative, "
                 f"got {operator_mp_residual_scale}"
+            )
+        if backbone_max_l is not None and (
+            isinstance(backbone_max_l, bool) or int(backbone_max_l) != backbone_max_l
+        ):
+            raise ValueError(
+                f"backbone_max_l must be a whole number, got {backbone_max_l}"
             )
         self.model_config = {
             "hidden_dim": int(hidden_dim),

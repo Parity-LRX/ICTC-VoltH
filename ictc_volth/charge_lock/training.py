@@ -656,6 +656,9 @@ def main():
         if world > 1 and not args.h0_cache:
             raise SystemExit("--h0 with several processes needs --h0-cache (they share the frames' z and dz/dx there)")
         trunk = h0t.H0Trunk.from_h0_checkpoint(args.h0, dict(h0t.SPEC, package=args.h0_package), dev)
+        if args.h0_lmax < 2 or not {(1, -1), (2, 1)} <= {(l, p) for l, p, _ in trunk.layout}:
+            raise SystemExit(f"--h0-lmax {args.h0_lmax}: the lock reads the H0 trunk's vectors and tensors of rank 2, so both "
+                             f"--h0-lmax and the trunk's largest degree must be 2 or more")
         if args.h0_hp == "yes":
             hp_check = hp_startup_check(trunk, TR[0], args.neighbor_backend)
             if rank == 0:

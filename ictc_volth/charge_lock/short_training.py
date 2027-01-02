@@ -803,6 +803,9 @@ def main():
         trunk = h0t.H0Trunk.from_h0_checkpoint(args.h0, dict(h0t.SPEC, package=args.h0_package), dev)
         if args.kind == "h0":                         # the trunk's environment cutoff
             args.rc = trunk.rc
+        top = max((l for l, p, _ in trunk.layout if p == (-1) ** l), default=0)
+        if args.kind in ("h0gnn", "mace") and args.h0_lmax > top:
+            raise SystemExit(f"--h0-lmax {args.h0_lmax}: the features of this H0 trunk end at l = {top}")
         pair_rc = max(args.rc, trunk.rc)              # h0gnn: one list for the trunk and the interaction
     if smooth is None and not whole:
         smooth = .5 * args.rc

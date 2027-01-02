@@ -281,6 +281,41 @@ def test_plateau_is_torchs():
             assert abs(want - got) < 1.1e-8, (seed, e, want, got)     # torch leaves out steps below 1e-8
 
 
+def test_plateau_in_updates(tmp_path):
+    """--plateau-updates: the same rule for a set of any size. The run uses what its record says, and goes on by it."""
+    a, b = T.in_epochs((10000, 4000, 1000), 100), T.in_epochs((10000, 4000, 1000), 501)
+    assert (a["patience"], a["cooldown"], b["patience"], b["cooldown"]) == (99, 40, 19, 8)
+    for n in (100, 500):                                     # a flat loss: the first drop after 5000 updates, the next ones 7000 apart
+        p, falls = T.Plateau(.7, threshold=.05, **T.in_epochs((5000, 2000, 1000), n)), []
+        p.epoch(1.)
+        for e in range(1, 20000 // n + 1):
+            was = p.state["scale"]
+            p.epoch(1.)
+            falls += [e * n] * (p.state["scale"] < was)
+        assert falls == [5000, 12000, 19000], (n, falls)
+    assert abs(a["ema"] - .0952) < 1e-4 and abs((1 - b["ema"]) - (1 - a["ema"]) ** 5.01) < 1e-9
+    assert T.in_epochs((0, 0, 1), 10**6) == dict(patience=0, cooldown=0, ema=1.)
+    for bad in (["3", "0", "1", "--patience", "2"], ["3", "0", "1", "--ema", ".1"], ["3", "0", "1", "--cooldown", "0"], ["-1", "0", "1"],
+                ["3", "-1", "1"], ["3", "0", "0"], ["3", "0", "1", "--schedule", "cosine"]):
+        with pytest.raises(SystemExit):
+            run(tmp_path, tmp_path / "x", "--plateau-updates", *bad)
+    for k, seed in ((1, 0), (2, 5), (3, 7)):
+        write(tmp_path, f"T00{k}", "train", seed=seed)
+    write(tmp_path, "V001", "validation", seed=9)
+    own = ("--blocks", "64", "--warmup-epochs", "0", "--threshold", ".99", "--factor", ".7", "--plateau-updates", "3", "3", "2")
+    run_on_cpu(tmp_path, tmp_path / "a", "--epochs", "4", *own)
+    man = load(tmp_path / "a/last.pt")["manifest"]["schedule"]
+    assert man == dict(name="plateau", factor=.7, threshold=.99, **T.in_epochs((3, 3, 2), 3)) and (man["patience"], man["cooldown"]) == (0, 1)
+    # the first loss is the best, no other is better by the threshold: a drop, an epoch that does not count, a drop
+    assert [round(e["next_lr"][0] / 2e-3, 6) for e in events(tmp_path / "a", "epoch")] == [1, .7, .7, .49]
+    run_on_cpu(tmp_path, tmp_path / "b", "--epochs", "4", *own, "--stop-after", "7")    # within an epoch, after the first drop
+    half = load(tmp_path / "b/last.pt")
+    assert half["receipt"]["step"] == 7 and (half["plateau"]["scale"], half["plateau"]["rest"]) == (.7, 1)
+    run_on_cpu(tmp_path, tmp_path / "b", "--epochs", "4", *own, "--resume", str(tmp_path / "b/last.pt"))      # in the same directory
+    a, b = (load(tmp_path / k / "last.pt") for k in "ab")
+    assert a["plateau"] == b["plateau"] and all(torch.equal(v, b["model"][k]) for k, v in a["model"].items())
+
+
 def test_warm_up():
     assert [T.lr_of(k, 1., 100, 10, .5) for k in (1, 10, 11)] == [T.FLOOR, 1., .5] and T.lr_of(1, 1., 100, 0, 1.) == 1.
     assert T.lr_of(100, 1., 100, 10) == T.FLOOR and T.lr_of(10, 1., 100, 10) == 1.
@@ -438,6 +473,30 @@ def test_run_with_labels_in_memory(data, tmp_path, kind, request):
         run(data, tmp_path / "c", *RUNS[kind], "--labels-in", "memory")
         c = load(tmp_path / "c/final.pt")["receipt"]["validation_rmse_meV"]
         assert c == pytest.approx(a["receipt"]["validation_rmse_meV"], rel=1e-3)
+
+
+def test_share_of_blocks(tmp_path, monkeypatch):
+    """--blocks below 1: that share of each frame's blocks, never fewer than BLOCKS nor more than there are. A run keeps it."""
+    assert [T.how_many(*q) for q in ((64, 1000), (64, 50), (.04, 10**6), (.04, 10**5), (.04, 1000), (.5, 20001), (.14, 10**5),
+                                     (.04, 18000, 9001), (64, 18000, 9001))] == \
+        [64, 50, 40000, T.BLOCKS, 1000, 10001, 14000, 9001, 64]
+    assert [T.number_or_share(q) for q in ("8192", "1", ".04", "1e4")] == [8192, 1, .04, 10000]
+    for bad in ("0", "-1", "1.5", "nan", "inf", "-.1"):
+        with pytest.raises(T.argparse.ArgumentTypeError):
+            T.number_or_share(bad)
+    monkeypatch.setattr(T, "BLOCKS", 40)
+    write(tmp_path, "T001", "train")
+    write(tmp_path, "T002", "train", seed=5)
+    write(tmp_path, "V001", "validation", seed=9)
+    run(tmp_path, tmp_path / "a", "--epochs", "1", "--blocks", ".5")
+    u = {u["frame"]: u for u in events(tmp_path / "a", "sampled")}
+    assert u["V001"]["blocks"] == 0 and load(tmp_path / "a/last.pt")["manifest"]["blocks"] == .5
+    assert all(u[k]["blocks"] == max(40, T.math.ceil(.5 * u[k]["of"])) < u[k]["of"] for k in ("T001", "T002"))
+    with pytest.raises(ValueError, match="another run"):
+        run(tmp_path, tmp_path / "b", "--epochs", "2", "--blocks", ".4", "--resume", str(tmp_path / "a/last.pt"))
+    run(tmp_path, tmp_path / "b", "--epochs", "2", "--blocks", ".5", "--resume", str(tmp_path / "a/last.pt"))
+    assert load(tmp_path / "b/last.pt")["receipt"]["step"] == 4
+    assert {k: q["blocks"] for k, q in u.items()} == {q["frame"]: q["blocks"] for q in events(tmp_path / "b", "sampled")}
 
 
 def test_blocks_of_a_larger_held_out_frame(tmp_path):

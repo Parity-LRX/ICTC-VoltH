@@ -239,7 +239,7 @@ python -u $CODE/scripts/train_h0.py --root $DATA --materials WSe2 \
 
 ```bash
 python -u $CODE/scripts/train_h0.py --root $DATA --materials TiO2_water \
-    --epochs 500 --patience 24 --cooldown 10 --ema 0.35 --warmup-epochs 2.5 --score-every 5 \
+    --epochs 500 --plateau-updates 10000 4000 1000 --warmup-epochs 2.5 --score-every 5 \
     --labels-in memory --out $RUNS/h0
 ```
 
@@ -255,16 +255,18 @@ python -u $CODE/scripts/train_h0.py --root $DATA --materials TiO2_water \
 | `--epochs` | 1000 | 见上 |
 | `--peak-lr` | 2e-3 2e-3 | 主干和读出头的峰值学习率 |
 | `--schedule` | plateau | 平滑后的验证误差停止下降就减半 |
-| `--patience` / `--cooldown` / `--ema` | 100 / 40 / 0.1 | 单位是 epoch。帧数多时按比例缩短 |
-| `--blocks` | 8192 | 每次更新最多抽多少个壳层块。抽样是加权的，平均等于全矩阵损失 |
+| `--patience` / `--cooldown` / `--ema` | 100 / 40 / 0.1 | plateau 规则的等待时间、降后冷却期和平滑系数，单位是 epoch |
+| `--plateau-updates` | 关 | 同样三个量改用更新步数给出（`10000 4000 1000`），代替上一行的选项。帧数多时用它，因为那时一个 epoch 就有很多步 |
+| `--factor` | 0.5 | 每次降到原来的几倍。0.7 更温和 |
+| `--blocks` | 8192 | 每次更新抽多少个壳层块，也可以写成占每帧总块数的比例（`0.04` 即 4%，至少 8192）。抽样是加权的，平均等于全矩阵损失 |
 | `--labels-in` | gpu | 显存放不下标签时用 `memory`，结果相同 |
 | `--holdout` | 验证划分 | 留出评估的帧 |
 
 其余参数保持默认。`--norm shared`、`--node-fade 0.8`、`--whole-grids` 这三项保证原子靠近、离开时特征平滑变化，
 是 MD 稳定的前提，不要关。
 
-基组里有 f 轨道时，原子自身的块需要五阶和六阶的角动量分量，网络的自环边传不了。`--onsite-sums` 默认打开，用邻居求和给出这几阶。
-没有 f 轨道时不加任何东西。不带它训练的旧检查点照常可用，续跑时沿用检查点自己的设置。
+基组里有 f 轨道时，原子自身的块需要五阶和六阶的角动量分量，主干的最高阶数是默认的 4 时，网络的自环边传不了。`--onsite-sums` 默认打开，用邻居求和给出这几阶。
+主干是 4 阶、又没有 f 轨道时，不加任何东西。不带它训练的旧检查点照常可用，续跑时沿用检查点自己的设置。
 
 内存估算：每个有向原子对的标签占 `4w²` 字节（无 SOC）或 `32w²` 字节（有 SOC），`w` 对所有原子相同：
 每个 l（0 到 3）取各元素里最多的壳层数，至少 1，乘 2l+1 再相加。`w = 27` 时分别约 3 kB 和 23 kB。
@@ -892,17 +894,19 @@ bands = levels(charged_hamiltonian(H0k, Sk, V, 1., atom), Sk, k)         # eV
 | `--skin` | 0.5 | Å，消息传到 `cutoff + skin` |
 | `--node-fade` | 0.8 | 传给原子的消息从 `0.8 × cutoff` 开始平滑衰减；`off` 关闭 |
 | `--whole-grids` / `--no-whole-grids` | 开 | 径向基覆盖到 `cutoff + skin` |
-| `--widths` | 网络自带 | 换通道数，JSON 格式：`mid_widths`、`final_node_widths`、`final_edge_widths`，每项为 `{"l,宇称": 通道数}` |
+| `--trunk-lmax` | 4 | 主干的最高角动量阶数 l，1 到 11：键方向的基和各层之间传递的特征都到这一阶。最后一次边更新交给输出头的分量由轨道决定，不由它决定；低于 4 时，这一次更新会自动多取所需的键方向阶数。越大越慢、越占显存。到 6 以后，`--onsite-sums` 就没有要补的了。电荷锁和短程头读主干的特征，能读的阶数不超过它，电荷锁至少需要 2 |
+| `--widths` | 网络自带 | 换通道数，JSON 格式：`mid_widths`、`final_node_widths`、`final_edge_widths`，每项为 `{"l,宇称": 通道数}`；每张表要写全它的所有分量：前两张表有哪些分量由 `--trunk-lmax` 决定，`final_edge_widths` 由轨道决定 |
 | `--onsite-sums` / `--no-onsite-sums` | 开 | 自环边传不了的在位分量由邻居求和给出 |
 | `--onsite-spacing` | 0.5 | Å，其中高斯函数的间距 |
 | `--onsite-rest` | 1 | meV，在位标签里网络表示不了的部分超过它就停 |
 | `--score-every` | 25 | 每多少 epoch 评估并存盘 |
 | `--loss` | `sampled` | 或 `full` |
-| `--blocks` | 8192 | 每次更新抽样的壳层块数 |
+| `--blocks` | 8192 | 每次更新抽样的壳层块数，或小于 1 的比例 |
 | `--norm` | `shared` | 归一化方式 |
 | `--peak-lr` | 2e-3 2e-3 | 主干、读出头 |
 | `--schedule` | `plateau` | 或 `cosine` |
 | `--patience`、`--cooldown` | 100、40 | plateau，单位 epoch |
+| `--plateau-updates` | 关 | plateau 的等待、冷却和平滑时间，单位是更新步数 |
 | `--threshold`、`--ema`、`--factor` | 0.05、0.1、0.5 | plateau：算作改善的比例、滑动平均权重、衰减倍数 |
 | `--warmup-epochs` | 10 | cosine 时为总数的十分之一 |
 | `--check-frames` | 5 | 启动时做旋转、反演检查的帧数 |

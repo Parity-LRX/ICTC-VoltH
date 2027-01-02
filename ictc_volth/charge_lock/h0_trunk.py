@@ -111,6 +111,9 @@ def build_decoder(spec, device=None, dtype=None):
         cfg.update(model)
         cfg["equivariant_norm"] = spec["norm"]       # the backbone's node / edge update norms
         dec = cls(**cfg)
+        asked, has = cfg.get("backbone_max_l") or 4, getattr(dec.backbone, "backbone_max_l", 4)
+        if has != asked:
+            raise ValueError(f"{pkg} made a trunk of largest degree {has}, not {asked}: code from before it could be chosen")
     finally:
         torch.set_num_threads(threads)
     _cast(dec, dtype or getattr(torch, spec["dtype"]), device, pkg)
@@ -278,7 +281,8 @@ class H0Trunk:
                     raise ValueError(f"spec {key} {built[key]!r}, but {path} was trained with {manifest[key]!r}")
                 built[key] = kind(manifest[key])
         model = manifest.get("model_config") or None
-        plain = lambda m: json.dumps(m, sort_keys=True, default=lambda v: v.tolist())  # noqa: E731  numpy, tensors
+        plain = lambda m: json.dumps({k: v for k, v in (m or {}).items() if k != "backbone_max_l" or v not in (None, 4)},  # noqa: E731
+                                     sort_keys=True, default=lambda v: v.tolist())    # (numpy, tensors; 4 is the default)
         if built.get("model") and plain(built["model"]) != plain(model):
             raise ValueError(f"spec model {built['model']!r}, but {path} was trained with {model or 'none in its manifest'!r}")
         built.pop("model", None)
@@ -317,6 +321,8 @@ class H0Trunk:
         if "enabled" not in takes:                    # no runtime, or one that could not be switched off again
             return False
         fast = {k: True for k in ("banked_geometry", "bond_frame_geometry") if first_order and k in takes}    # (an older one lacks them)
+        if "frame_max_rank" in takes and getattr(self.decoder.backbone, "backbone_max_l", 4) > 5:
+            fast["frame_max_rank"] = 7                # the default, 5, leaves out the layers of a trunk of larger degree
         return bool(hp.configure_eager_hp(self.decoder, enabled=enabled, **fast))
 
     @property
