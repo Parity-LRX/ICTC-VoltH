@@ -20,6 +20,12 @@ from .precision import (
     cast_module_scientific_precision,
     complex_dtype_for_real,
 )
+from .onsite_neighbour_sums import (
+    OnsiteNeighbourSums,
+    missing_onsite_carriers,
+    needed_onsite_carriers,
+    self_loop_carriers,
+)
 from .monotone_charge_spline import (
     MonotoneChargeSplineEvaluation,
     MonotoneChargeSplineFunctional,

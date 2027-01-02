@@ -21,6 +21,7 @@ from .mpnn_hamiltonian import (
     _IdentityBackwardAffine,
     _ReferenceCarrierLinear,
 )
+from .onsite_neighbour_sums import OnsiteNeighbourSums
 from .monotone_charge_spline import (
     MonotoneChargeSplineEvaluation,
     MonotoneChargeSplineFunctional,
@@ -918,6 +919,7 @@ class SharedReferenceEquilibriumHamiltonian(nn.Module):
         reference_operator_residual_trainable: bool = True,
         charge_energy_residual_head: nn.Module | None = None,
         affine_charge_gauge_correction_head: nn.Module | None = None,
+        reference_operator_onsite_sums: OnsiteNeighbourSums | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(geometry_model, DoubleCoverHamiltonianMPNN):
@@ -1025,6 +1027,16 @@ class SharedReferenceEquilibriumHamiltonian(nn.Module):
         self.reference_operator_residual_trainable = bool(
             reference_operator_residual_trainable
         )
+        # The on-site carriers a strict self loop cannot hold (None: none is
+        # missing, or the network is one of before this option). Registered
+        # only if there is one, so older checkpoints load as they are.
+        if reference_operator_onsite_sums is not None and not isinstance(
+            reference_operator_onsite_sums, OnsiteNeighbourSums
+        ):
+            raise TypeError(
+                "reference_operator_onsite_sums must be OnsiteNeighbourSums"
+            )
+        self.reference_operator_onsite_sums = reference_operator_onsite_sums
         if (
             self.reference_operator_residual_head is not None
             and not self.reference_operator_residual_trainable
@@ -1369,7 +1381,7 @@ class SharedReferenceEquilibriumHamiltonian(nn.Module):
 
         head = self.reference_operator_residual_head
         if head is None:
-            return neutral_edge
+            return self._with_onsite_sums(neutral_edge, features)
         enriched = (
             raw_edge
             if self.reference_operator_feature_enricher is None
@@ -1407,7 +1419,17 @@ class SharedReferenceEquilibriumHamiltonian(nn.Module):
                     "reference operator residual carrier shape or dtype changed"
                 )
             result[carrier] = base + residual
-        return result
+        return self._with_onsite_sums(result, features)
+
+    def _with_onsite_sums(
+        self,
+        edge: dict[tuple[int, int], torch.Tensor],
+        features: dict[str, Any],
+    ) -> dict[tuple[int, int], torch.Tensor]:
+        """The carriers a strict self loop cannot hold, there from sums over the
+        neighbours instead of the residual head, in physical carrier units."""
+        sums = self.reference_operator_onsite_sums
+        return edge if sums is None else sums(edge, features)
 
     @property
     def large_operator_response_heads(self) -> int:

@@ -280,6 +280,10 @@ python -u $CODE/scripts/train_h0.py --root $DATA --materials TiO2_water \
 Leave the other options at their defaults. `--norm shared`, `--node-fade 0.8` and `--whole-grids` make the features change smoothly when atoms
 approach or leave. The dynamics needs that to be stable, so do not turn them off.
 
+With f orbitals in the basis, the blocks on the atoms need angular ranks that the network's self loops cannot carry (5 and 6). `--onsite-sums`, on by
+default, takes them from sums over the neighbours. Without f orbitals nothing is added. Checkpoints trained without it keep working, and a resumed run
+keeps its checkpoint's setting.
+
 Memory: the label of a directed atom pair takes `4w²` bytes (without SOC) or `32w²` bytes (with SOC). `w` is the same for all atoms: for each l from
 0 to 3 take the largest number of shells among the elements, at least 1, times 2l+1, and add up. With `w = 27` that is about 3 kB and 23 kB.
 
@@ -944,6 +948,10 @@ The output of `--help` always has the last word.
 | `--skin` | 0.5 | Å, the messages reach `cutoff + skin` |
 | `--node-fade` | 0.8 | the messages to the atoms fade smoothly from `0.8 × cutoff` on; `off` turns this off |
 | `--whole-grids` / `--no-whole-grids` | on | the radial basis reaches `cutoff + skin` |
+| `--widths` | the network's own | other channel numbers, as JSON: `mid_widths`, `final_node_widths`, `final_edge_widths`, each `{"l,parity": channels}` |
+| `--onsite-sums` / `--no-onsite-sums` | on | sums over the neighbours for the on-site ranks the self loops cannot carry |
+| `--onsite-spacing` | 0.5 | Å, the spacing of their Gaussians |
+| `--onsite-rest` | 1 | meV, stop if the on-site labels hold more than this that the network cannot represent |
 | `--score-every` | 25 | epochs between scores and checkpoints |
 | `--loss` | `sampled` | or `full` |
 | `--blocks` | 8192 | shell blocks drawn per update |

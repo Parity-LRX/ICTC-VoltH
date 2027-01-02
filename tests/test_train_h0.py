@@ -23,8 +23,8 @@ A = T.api(PKG)
 
 SHELLS = {8: (2, 1, 1), 1: (1, 1)}                          # per l: O-like 2s1p1d, H-like 1s1p
 CUT, SKIN = 7.2, .4                                         # A, not the defaults
-BEFORE = dict(norm="hybrid", node_fade=None, whole_grids=False)                          # not the defaults
-OPTIONS = ("--norm", "hybrid", "--node-fade", "off", "--no-whole-grids")                # the same on the command line
+BEFORE = dict(norm="hybrid", node_fade=None, whole_grids=False, onsite_sums=None)        # not the defaults
+OPTIONS = ("--norm", "hybrid", "--node-fade", "off", "--no-whole-grids", "--no-onsite-sums")   # the same on the command line
 CPU = torch.device("cpu")
 
 
@@ -177,8 +177,9 @@ def test_rotation(data, toy, monkeypatch):
 
 
 def run(data, out, *more, material="toy"):
+    """--onsite-rest: the made-up labels are random, with parts on the atoms that no material without magnetism has."""
     return T.main(["--root", str(data), "--materials", material, "--package", PKG, "--cutoff", str(CUT), "--skin", str(SKIN),
-                   "--epochs", "3", "--score-every", "1", "--out", str(out), *more])
+                   "--epochs", "3", "--score-every", "1", "--onsite-rest", "1e6", "--out", str(out), *more])
 
 
 def run_on_cpu(*args):
@@ -575,7 +576,8 @@ def test_defaults(toy):
     """At 8 A + 0.5 A the network of the defaults, and that of the other choices."""
     layout, base = toy[1], dict(cutoff_A=8., skin_A=.5, tier="full", layout="authoritative-parity", build_threads=4)
     shells = dict(species_list=[1, 8], head_shell_max_multiplicity=2, ictd_fusion_reference_shell_multiplicities=[2, 1, 1, 1])
-    assert T.network_spec(layout) == dict(base, norm="shared", model_config=dict(
+    sums = dict(spacing_A=.5, shells={"1": [1, 1, 0, 0], "8": [2, 1, 1, 0]})
+    assert T.network_spec(layout) == dict(base, norm="shared", onsite_sums=sums, model_config=dict(
         shells, ictd_fusion_node_message_transition_fraction=.8, ictd_fusion_radial_grids_to_environment=True))
     assert T.network_spec(layout, **BEFORE) == dict(base, norm="hybrid", model_config=shells)
     spacing = [[end / (n - 1) for n in T.gaussians(end)] for end in (4.5, 5.5, 8.5, 11.08, 12.5)]
@@ -610,6 +612,48 @@ def test_other_cutoffs(rc, tmp_path):
     far, scale = seen(rc + 3.), seen(rc + 3.).abs().max()
     assert torch.equal(seen(rc + .8), far) and float((seen(.8 * rc) - far).abs().max()) > 1e-4 * scale
     assert float((seen(rc + .45) - far).abs().max()) < float((seen(rc) - far).abs().max())
+
+
+WIDTHS = {"mid_widths": {"0,1": 72, "1,-1": 40, "2,1": 24, "3,-1": 12, "4,1": 10},
+          "final_node_widths": {"0,1": 72, "1,-1": 40, "1,1": 36, "2,-1": 20, "2,1": 24, "3,-1": 12, "3,1": 9, "4,1": 10},
+          "final_edge_widths": {"0,-1": 40, "0,1": 60, "1,-1": 96, "1,1": 106, "2,-1": 88, "2,1": 104, "3,-1": 48, "3,1": 64, "4,-1": 30,
+                                "4,1": 24, "5,1": 8, "5,-1": 8, "6,-1": 4, "6,1": 6, "7,1": 2}}
+
+
+def test_other_widths(data, toy, tmp_path):
+    """--widths: the channels are those asked for, in training, in the checkpoint and for the lock's reader; the rest is as registered;
+    the network still transforms rightly; a run does not go on with other channels."""
+    layout, plain = toy[1], toy[2]
+    spec = T.network_spec(layout, CUT, SKIN, widths=WIDTHS)
+    more = {k: v for k, v in spec["model_config"].items() if plain["model_config"].get(k) != v}
+    assert spec["layout"] == "scalable" and set(more) == {"reference_layout_width_overrides", "ictd_fusion_final_edge_multiplicities"}
+    assert more["ictd_fusion_final_edge_multiplicities"] == [60, 106, 104, 64, 30, 8, 6, 2]
+    assert {k: v for k, v in spec.items() if k not in ("layout", "model_config")} == {
+        k: v for k, v in plain.items() if k not in ("layout", "model_config")}
+    assert T.network_spec(layout, CUT, SKIN) == plain                            # without --widths nothing changes
+    args = ("--widths", json.dumps(WIDTHS))
+    run(data, tmp_path / "a", *args, "--stop-after", "2")
+    assert all(u["passed"] for u in events(tmp_path / "a", "checks"))           # partners, rotation, inversion
+    st, asked = load(tmp_path / "a/last.pt"), {n: {tuple(map(int, k.split(","))): w for k, w in q.items()} for n, q in WIDTHS.items()}
+    h0t = pytest.importorskip("ictc_volth.charge_lock.h0_trunk")
+    b = h0t.H0Trunk.from_h0_checkpoint(tmp_path / "a/last.pt", dict(h0t.SPEC, package=PKG)).decoder.backbone
+    assert b.mid_widths_effective == asked["mid_widths"] and b.final_edge_widths == asked["final_edge_widths"]
+    assert b.final_node_widths == asked["final_node_widths"]
+    some = T.build(A, T.network_spec(layout, CUT, SKIN, widths={"mid_widths": WIDTHS["mid_widths"]}), CPU, 3).geometry_model.backbone
+    usual = T.build(A, plain, CPU, 3).geometry_model.backbone                   # a table left out keeps the registered numbers
+    assert some.mid_widths_effective == asked["mid_widths"] and usual.final_node_widths == some.final_node_widths
+    assert usual.final_edge_widths == some.final_edge_widths
+    assert st["manifest"]["model_config"]["reference_layout_width_overrides"] == T.channel_tables(WIDTHS)
+    with pytest.raises(ValueError, match="of another run"):
+        run(data, tmp_path / "b", "--resume", str(tmp_path / "a/last.pt"))
+    run(data, tmp_path / "b", *args, "--resume", str(tmp_path / "a/last.pt"), "--stop-after", "3")
+    for bad, why in (({}, "some of"), ({"mid": {"0,1": 8}}, "some of"), ({"mid_widths": {"0,1": 0}}, "whole numbers"),
+                     ({"mid_widths": {"0,1": 8.5}}, "whole numbers"), ({"mid_widths": {"0,2": 8}}, "carriers are"),
+                     ({"final_edge_widths": {"0,1": 8, "2,1": 8}}, "every l")):
+        with pytest.raises(ValueError, match=why):
+            T.network_spec(layout, CUT, SKIN, widths=bad)
+    with pytest.raises(ValueError, match="exactly the authoritative carrier set"):                  # one carrier is missing
+        T.build(A, T.network_spec(layout, CUT, SKIN, widths={"mid_widths": {"0,1": 72, "1,-1": 40}}), CPU, 3)
 
 
 def test_labels_beyond_the_cutoff(data, toy, tmp_path):

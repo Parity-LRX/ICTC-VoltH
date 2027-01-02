@@ -263,6 +263,9 @@ python -u $CODE/scripts/train_h0.py --root $DATA --materials TiO2_water \
 其余参数保持默认。`--norm shared`、`--node-fade 0.8`、`--whole-grids` 这三项保证原子靠近、离开时特征平滑变化，
 是 MD 稳定的前提，不要关。
 
+基组里有 f 轨道时，原子自身的块需要五阶和六阶的角动量分量，网络的自环边传不了。`--onsite-sums` 默认打开，用邻居求和给出这几阶。
+没有 f 轨道时不加任何东西。不带它训练的旧检查点照常可用，续跑时沿用检查点自己的设置。
+
 内存估算：每个有向原子对的标签占 `4w²` 字节（无 SOC）或 `32w²` 字节（有 SOC），`w` 对所有原子相同：
 每个 l（0 到 3）取各元素里最多的壳层数，至少 1，乘 2l+1 再相加。`w = 27` 时分别约 3 kB 和 23 kB。
 
@@ -889,6 +892,10 @@ bands = levels(charged_hamiltonian(H0k, Sk, V, 1., atom), Sk, k)         # eV
 | `--skin` | 0.5 | Å，消息传到 `cutoff + skin` |
 | `--node-fade` | 0.8 | 传给原子的消息从 `0.8 × cutoff` 开始平滑衰减；`off` 关闭 |
 | `--whole-grids` / `--no-whole-grids` | 开 | 径向基覆盖到 `cutoff + skin` |
+| `--widths` | 网络自带 | 换通道数，JSON 格式：`mid_widths`、`final_node_widths`、`final_edge_widths`，每项为 `{"l,宇称": 通道数}` |
+| `--onsite-sums` / `--no-onsite-sums` | 开 | 自环边传不了的在位分量由邻居求和给出 |
+| `--onsite-spacing` | 0.5 | Å，其中高斯函数的间距 |
+| `--onsite-rest` | 1 | meV，在位标签里网络表示不了的部分超过它就停 |
 | `--score-every` | 25 | 每多少 epoch 评估并存盘 |
 | `--loss` | `sampled` | 或 `full` |
 | `--blocks` | 8192 | 每次更新抽样的壳层块数 |

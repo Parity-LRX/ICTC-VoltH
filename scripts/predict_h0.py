@@ -33,6 +33,8 @@ def network(path, device, plain=False):
     layout = T.Layout([(int(z), [(l, n, m) for l, k in enumerate(count) for n in range(1, k + 1) for m in order(l)])
                        for z, count in man["shells"].items()], order)
     spec = {k: man[k] for k in ("cutoff_A", "skin_A", "tier", "norm", "layout", "build_threads", "model_config")}
+    if man.get("onsite_sums"):
+        spec["onsite_sums"] = man["onsite_sums"]
     net = T.build(A, spec, torch.device(device), man["seed"])
     own, ref = T.bases(net), st["basis_reference"]
     if set(own) != set(ref) or not all(torch.allclose(own[k], v, rtol=1e-6, atol=5e-7) for k, v in ref.items()):

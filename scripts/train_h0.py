@@ -22,6 +22,11 @@ The network predicts spinor blocks (local order: all orbitals up, then all down)
 times the identity in spin; the scores then compare the spin-independent part (uu + dd) / 2 with H, and give the
 rest, which a reader drops, as 'spin_rest'.
 
+The blocks on the atoms are decoded from edges without a direction, which hold no carrier above the trunk's largest l; shells
+may need some (with f: ranks 5 and 6). Sums over the neighbours give those (--onsite-sums, on by default;
+ictc_volth/models/onsite_neighbour_sums.py); which ones follows from the shells, and where none is missing nothing is added.
+The labels' blocks on the atoms are looked at for parts that neither has, as magnetism would give (--onsite-rest).
+
 Checks at the start. On every frame: H(j, i, -R)^H = H(i, j, R) of the label, and that its pairs are those within the
 cutoff. On --check-frames of them, evenly spread, and on every frame with a pair of elements that none before it had (see
 symmetry() and check()): the map of the sampled loss against the decoder, all blocks; the same of the prediction; H
@@ -64,12 +69,14 @@ import torch
 SCALE = .0025                                               # eV: the loss is (RMSE / SCALE)^2
 PEAK, FLOOR = dict(geometry=2.e-3, operator=2.e-3), 1.e-6   # learning rates: backbone and direct head; residual head
 NORM, NODE_FADE, WHOLE_GRIDS = "shared", .8, True           # the network's defaults
+ONSITE = .5                                                 # A, and the spacing of the Gaussians of the on-site neighbour sums
 GRIDS = (128, 64), 8.5                                      # its Gaussians (radial filters, first pair row) up to this distance, A
 BLOCKS = 8192                                               # shell blocks per update of the sampled loss
 WARMUP, CLIP = .1, 10.
 AO = "abacus-signed-real-v2"                                # sign convention of the ABACUS orbitals in the labels
 SPLITS = ("train", "validation")
 LMAX = 3                                                    # the network's shells: s, p, d, f
+TABLES = ("mid_widths", "final_node_widths", "final_edge_widths")                     # what --widths may set
 DATA = "abacus-local-8-v1"                                  # version of the operators8 files
 TOL, SHAKE = 1.e-4, .1                                      # relative error of a frame that transforms rightly; A
 MOVES = dict(rotation=((.5, .3, .7), False), inversion=((0., 0., 0.), True))          # axis times angle, inverted or not
@@ -86,11 +93,17 @@ def api(package):
         if err.name != f"{package}.models.hp_runtime":
             raise
         hp = None
+    try:
+        onsite = m("models.onsite_neighbour_sums")
+    except ModuleNotFoundError as err:                      # an older copy
+        if err.name != f"{package}.models.onsite_neighbour_sums":
+            raise
+        onsite = None
     root = Path(m("models").__file__).resolve().parents[1]
     sha = hashlib.sha256()
     for f in sorted(root.rglob("*.py")):
         sha.update(str(f.relative_to(root)).encode() + f.read_bytes())
-    return SimpleNamespace(name=package, sha256=sha.hexdigest(), hp=hp, schema=m("data.schema"),
+    return SimpleNamespace(name=package, sha256=sha.hexdigest(), hp=hp, onsite=onsite, schema=m("data.schema"),
                            m_order=m("data.abacus.basis").abacus_m_order,
                            config=m("models.bi2te3_reference_f_model_config").bi2te3_reference_f_model_config,
                            decoder=m("models.mpnn_hamiltonian").HamiltonianMPNN,
@@ -260,9 +273,27 @@ def gaussians(reach):
     return tuple(max(2, 1 + round((k - 1) * reach / end)) for k in count)
 
 
-def network_spec(layout, cutoff=8., skin=.5, tier="full", norm=NORM, threads=4, node_fade=NODE_FADE, whole_grids=WHOLE_GRIDS):
+def channel_tables(widths):
+    """--widths as the package takes it: table -> carrier "l,parity" -> channels. A table names all of its carriers (the package
+    refuses others: the set of carriers is no matter of size); tables left out keep the registered numbers."""
+    if not isinstance(widths, dict) or not widths or set(widths) - set(TABLES):
+        raise ValueError(f"widths: some of {TABLES}, not {sorted(widths) if isinstance(widths, dict) else widths!r}")
+    out = {}
+    for name, table in widths.items():
+        if not isinstance(table, dict) or not table or any(type(w) is not int or w < 1 for w in table.values()):
+            raise ValueError(f"widths, {name}: whole numbers of channels from 1, by carrier")
+        keys = [tuple(int(u) for u in k.split(",")) for k in table]
+        if any(len(k) != 2 or k[0] < 0 or k[1] not in (-1, 1) for k in keys) or len(set(keys)) != len(keys):
+            raise ValueError(f"widths, {name}: carriers are 'l,1' or 'l,-1', each once, not {sorted(table)}")
+        out[name] = {f"{l},{p}": w for (l, p), w in sorted(zip(keys, table.values()))}
+    return out
+
+
+def network_spec(layout, cutoff=8., skin=.5, tier="full", norm=NORM, threads=4, node_fade=NODE_FADE, whole_grids=WHOLE_GRIDS, widths=None,
+                 onsite_sums=ONSITE):
     """What the network is built from. model_config: the entries in which it differs from the registered configuration (so none of
-    the options that are off: the networks of before them have none)."""
+    the options that are off: the networks of before them have none). onsite_sums: spacing of the Gaussians (A) of the sums over the
+    neighbours that give the blocks on the atoms what the trunk's self loops cannot hold; None: none."""
     more, contract = {}, "authoritative-parity"
     if node_fade is not None:
         more["ictd_fusion_node_message_transition_fraction"] = float(node_fade)
@@ -272,7 +303,22 @@ def network_spec(layout, cutoff=8., skin=.5, tier="full", norm=NORM, threads=4, 
         if count != GRIDS[0]:                               # the layout that takes other numbers
             contract = "scalable"
             more.update(radial_basis=count[0], ictd_fusion_distance_basis=count[1])
-    return dict(cutoff_A=float(cutoff), skin_A=float(skin), tier=tier, norm=norm, layout=contract,
+    if widths is not None:                                  # channels other than the registered ones
+        contract, tables = "scalable", channel_tables(widths)
+        more["reference_layout_width_overrides"] = tables
+        if "final_edge_widths" in tables:                   # the head's interface: the widest carrier of every l
+            edge = {}
+            for k, w in tables["final_edge_widths"].items():
+                l = int(k.split(",")[0])
+                edge[l] = max(w, edge.get(l, 0))
+            if sorted(edge) != list(range(len(edge))):
+                raise ValueError(f"widths, final_edge_widths: every l from 0, not {sorted(edge)}")
+            more["ictd_fusion_final_edge_multiplicities"] = [edge[l] for l in sorted(edge)]
+    if isinstance(onsite_sums, bool):
+        raise ValueError("onsite_sums: the spacing of the Gaussians in A, or None")
+    sums = {} if onsite_sums is None else dict(onsite_sums=dict(
+        spacing_A=float(onsite_sums), shells={str(z): list(s) for z, s in sorted(layout.shells.items())}))
+    return dict(cutoff_A=float(cutoff), skin_A=float(skin), tier=tier, norm=norm, layout=contract, **sums,
                 build_threads=threads,                      # the bases' signs depend on LAPACK's threads (h0_trunk)
                 model_config=dict(species_list=layout.species, head_shell_max_multiplicity=max(layout.mult),
                                   ictd_fusion_reference_shell_multiplicities=list(layout.mult), **more))
@@ -296,11 +342,17 @@ def build(A, spec, device, seed):
                            tensor_product_channels=4, tensor_product_paths=4, gram_channels=0)
         decoder = heads.anchor_decoder
         decoder._reference_direct_select_before_expand = decoder._reference_direct_prepared_contraction = True
+        more, sums = {}, spec.get("onsite_sums")
+        if sums:
+            if A.onsite is None:
+                raise RuntimeError(f"{A.name} has no on-site neighbour sums")
+            more["reference_operator_onsite_sums"] = A.onsite.OnsiteNeighbourSums.for_model(
+                decoder, {int(z): s for z, s in sums["shells"].items()}, sums["spacing_A"])        # None: nothing is missing
         net = A.bundle(decoder, torch.tensor([-.15, 0., .15], dtype=torch.float64), nonlinear_modes=1,
                        periodic_hodge_charge_profile=True, local_response_cutoff_angstrom=spec["cutoff_A"],
                        local_response_cutoff_mode="hard", thermodynamic_hamiltonian_closure=True,
                        reference_operator_residual_head=heads.anchor,
-                       reference_operator_feature_enricher=heads.feature_enricher).to(device)
+                       reference_operator_feature_enricher=heads.feature_enricher, **more).to(device)
     finally:
         torch.set_num_threads(threads)
     net.hp = False
@@ -309,8 +361,17 @@ def build(A, spec, device, seed):
 
 def families(net):
     """The trainable parts: the rest of the bundle (charge response) takes no part in H0 and stays as built."""
+    sums = getattr(net, "reference_operator_onsite_sums", None)
     return dict(geometry=[net.geometry_model], operator=[
-        net.reference_operator_residual_head, net.reference_operator_feature_enricher])
+        net.reference_operator_residual_head, net.reference_operator_feature_enricher] + [sums] * (sums is not None))
+
+
+def onsite_carriers(A, net, layout):
+    """For the log: what the blocks on the atoms need, as l and parity, beyond what the trunk's self loops hold."""
+    natural, other = A.onsite.missing_onsite_carriers(net.geometry_model, layout.shells)
+    name, sums = lambda c: f"{c[0]}{'+' if c[1] > 0 else '-'}", getattr(net, "reference_operator_onsite_sums", None)  # noqa: E731
+    return dict(missing=[name(c) for c in natural], other_parity=[name(c) for c in other],
+                from_sums=[] if sums is None else [name(c) for c in sums.carriers])
 
 
 def set_mode(A, net, train, hp=None):
@@ -372,6 +433,16 @@ def sample(A, layout, f, spec, rotation=None, whole=True):
     return s, args, SimpleNamespace(pair=pair, row=slot0[row], col=slot0[col])
 
 
+def geometry(root, key, meta, layout, rc):
+    """What the on-site neighbour sums of a frame are made of: the elements' places, and every edge within rc (atom, neighbour, vector,
+    cell shift)."""
+    refuse(key, meta)
+    with np.load(Path(root) / "tables" / "arrays" / f"{key}.npz") as a:
+        x, c, Z = torch.tensor(a["x"]).double(), torch.tensor(a["c"]).double(), a["Z"].tolist()
+    i, j, shift, _ = neighbours(x, c, rc)
+    return torch.tensor([layout.species.index(z) for z in Z]), i, j, x[j] + shift.to(x) @ c - x[i], shift
+
+
 def predict(net, s, args):
     """H0 as groups of equal shell-block shape: .indices (shell blocks of the table), .values (blocks, 2a, 2b)."""
     feat = net._backbone_features(s, **args)
@@ -414,6 +485,7 @@ class BlockMap:
 
     def __init__(self, layout):
         self.layout, self.known, self.D = layout, set(), {}  # D: (l, r) -> places (n m, k) and matrix (k, elements)
+        self.spaces = {}                                    # onsite_space's
 
     def wants(self, f):
         """The shells of the frame's elements, and the pairs of shells in its blocks that no frame before had."""
@@ -438,6 +510,7 @@ class BlockMap:
         self.keys = sorted(unit)
         shapes = [tuple(unit[k].shape[1:]) for k in self.keys]
         sizes, edges = [q * w for q, w in shapes], len(unit[self.keys[0]])
+        self.sizes = sizes
         self.width, row, kinds = sum(sizes), self.rows(feat, f).to(dev), {}
         away = ~((f.i == f.j) & (f.T == 0).all(1))
         for a in has:                                       # pairs of one kind, never both directions of one
@@ -476,6 +549,42 @@ class BlockMap:
             raise RuntimeError(f"the decoder treats the radial functions of l = {l}, {r} differently")
         take[(n - 1) * mult[r] + m - 1] = at
         self.known.add((u, v))
+
+    @torch.no_grad()
+    def onsite_space(self, u, v, held):
+        """What the carriers `held` of a self loop can put into the block of the shells u = (l, n), v = (r, m) on an atom, as
+        orthonormal rows. There both directions are one edge, H = D u + (D u)^H: a place that both parts use counts once, with
+        their sum."""
+        key = u, v, frozenset(held)
+        if key not in self.spaces:
+            (l, n), (r, m), mult = u, v, self.layout.mult
+            keep = torch.cat([torch.full((size,), k in held) for k, size in zip(self.keys, self.sizes)])
+            (at, D), (to, E), a, b = self.D[l, r], self.D[r, l], 2 * (2 * l + 1), 2 * (2 * r + 1)
+            at, to = at[(n - 1) * mult[r] + m - 1].cpu(), to[(m - 1) * mult[l] + n - 1].cpu()
+            E = (E.cpu().view(-1, b, a, 2).transpose(1, 2) * torch.tensor([1., -1.])).flatten(1)
+            G = torch.zeros(len(keep), D.shape[1], dtype=torch.float64).index_add_(0, at, D.cpu().double()).index_add_(0, to, E.double())
+            places = [p for p in sorted({*at.tolist(), *to.tolist()}) if keep[p]]
+            _, s, V = torch.linalg.svd(G[places], full_matrices=False)
+            self.spaces[key] = V[s > 1.e-5 * s.max()] if len(s) else V
+        return self.spaces[key]
+
+    @torch.no_grad()
+    def onsite_rest(self, f, held):
+        """The label's blocks on the atoms, and what is left of them when the carriers `held` of the atoms' self loops fit them as well as
+        they can: RMS of both over the elements the loss counts, and the largest element left (eV)."""
+        layout, Z = self.layout, torch.tensor(f.Z)
+        own = ((f.i == f.j) & (f.T == 0).all(1)).nonzero()[:, 0]
+        whole = left = count = most = 0.
+        for z in set(f.Z):
+            Y, shells = f.Y[own[Z[f.i[own]] == z]], [(l, n) for l, c in enumerate(layout.shells[z]) for n in range(1, c + 1)]
+            for l, n in shells:
+                for r, m in shells:
+                    V, (i, j) = self.onsite_space((l, n), (r, m), held), (layout.spin_block(q) for q in ((l, n), (r, m)))
+                    h = torch.view_as_real(Y[:, i[:, None], j[None, :]]).flatten(1).double()
+                    d = h - h @ V.T @ V
+                    whole, left, most = whole + float(h.square().sum()), left + float(d.square().sum()), max(most, float(d.abs().max()))
+                    count += len(h) * 4 * (2 * l + 1) * (2 * r + 1) / (1 if f.soc else 2)
+        return dict(label_rms_eV=math.sqrt(whole / count), left_rms_eV=math.sqrt(left / count), left_largest_eV=most)
 
     @staticmethod
     def rows(feat, f):
@@ -978,6 +1087,16 @@ def main(argv=None):
     p.add_argument("--whole-grids", action=argparse.BooleanOptionalAction, default=WHOLE_GRIDS,
                    help="the Gaussians of the distance reach cutoff + skin, with one spacing at every cutoff; without: 128 to the "
                         "cutoff and 64 to 6 A")
+    p.add_argument("--widths", type=json.loads, metavar="JSON",
+                   help='channels of the trunk other than the registered ones, by table and carrier (l,parity): {"mid_widths": {"0,1": 96, '
+                        '"1,-1": 48, ...}, "final_node_widths": {...}, "final_edge_widths": {...}}; the carriers themselves are fixed')
+    p.add_argument("--onsite-sums", action=argparse.BooleanOptionalAction, default=None,
+                   help="sums over the neighbours for the parts of the blocks on the atoms that the trunk's self loops cannot hold "
+                        "(ranks above its largest l: with f shells 5 and 6); nothing is added where nothing is missing. Default: on; with "
+                        "--resume as in the checkpoint")
+    p.add_argument("--onsite-spacing", type=float, help=f"A, of their Gaussians (default {ONSITE}; with --resume the checkpoint's)")
+    p.add_argument("--onsite-rest", type=float, default=1., help="meV: with --onsite-sums, stop if the labels' blocks on the atoms hold "
+                   "more (RMS) that neither the trunk nor the sums can give, as with magnetism")
     p.add_argument("--score-every", type=int, default=25, help="epochs between scores and checkpoints")
     p.add_argument("--loss", choices=("sampled", "full"), default="sampled",
                    help="sampled: --blocks shell blocks per update, drawn in strata, weighted so that their mean is the full one")
@@ -1007,8 +1126,10 @@ def main(argv=None):
     a = p.parse_args(argv)
     if min(a.epochs, a.score_every, 1 if a.stop_after is None else a.stop_after) < 1:
         p.error("--epochs, --score-every and --stop-after are at least 1")
-    if min(a.blocks, a.check_frames) < 1 or min(a.peak_lr) <= 0:
-        p.error("--blocks and --check-frames are at least 1, --peak-lr above 0")
+    if min(a.blocks, a.check_frames) < 1 or min(a.peak_lr) <= 0 or not (a.onsite_spacing is None or a.onsite_spacing > 0):
+        p.error("--blocks and --check-frames are at least 1, --peak-lr and --onsite-spacing above 0")
+    if a.onsite_sums is False and a.onsite_spacing is not None:
+        p.error("--onsite-spacing does nothing with --no-onsite-sums")
     if (not (0. < a.ema <= 1. and 0. < a.factor < 1. and 0. <= a.threshold < 1.)
             or min(a.patience, a.cooldown, a.warmup_epochs or 0.) < 0):
         p.error("0 < --ema <= 1, 0 < --factor < 1, 0 <= --threshold < 1; --patience, --cooldown, --warmup-epochs from 0")
@@ -1040,7 +1161,14 @@ def main(argv=None):
                              + (f" (left out for their exact symmetries: {left_out})" if left_out else ""))
         return ids
     trained(train)
-    spec, peak = network_spec(layout, a.cutoff, a.skin, norm=a.norm, node_fade=a.node_fade, whole_grids=a.whole_grids), dict(zip(PEAK, a.peak_lr))
+    st = None if a.resume is None else torch.load(a.resume, map_location="cpu", weights_only=True)
+    sums = None if st is None else st["manifest"].get("onsite_sums")
+    if a.onsite_sums is None:                               # a run that goes on keeps its network, one of before the sums too
+        a.onsite_sums = A.onsite is not None if st is None else sums is not None
+    if a.onsite_spacing is None:
+        a.onsite_spacing = sums["spacing_A"] if sums else ONSITE
+    spec, peak = network_spec(layout, a.cutoff, a.skin, norm=a.norm, node_fade=a.node_fade, whole_grids=a.whole_grids, widths=a.widths,
+                              onsite_sums=a.onsite_spacing if a.onsite_sums else None), dict(zip(PEAK, a.peak_lr))
     plateau = Plateau(a.factor, a.patience, a.cooldown, a.threshold, a.ema) if a.schedule == "plateau" else None
     fast = dev.type == "cuda" and A.hp is not None and not a.plain
     why = None if fast else "--plain" if a.plain else "no GPU" if dev.type != "cuda" else f"{A.name} has none"
@@ -1065,20 +1193,28 @@ def main(argv=None):
                     loss=a.loss, loss_scale_eV=SCALE, score_every=a.score_every, fast_kernels=fast, package=A.name,
                     **(dict(blocks=a.blocks, sampler="strata-1", numpy=np.__version__) if a.loss == "sampled" else {}),
                     package_sha256=A.sha256, torch=str(torch.__version__))
-    st = man = None
-    if a.resume is not None:                                # which frames are symmetric was found when the run began
-        st = torch.load(a.resume, map_location="cpu", weights_only=True)
+    man = None
+    if st is not None:                                      # which frames are symmetric was found when the run began
         man = manifest([k for k in train + held if k in st["manifest"].get("symmetric_ids", ())])
         same_run(a.resume, st["manifest"], man)
         there = a.out / "manifest.json"
         if there.is_file():
             same_run(there, json.loads(there.read_text()), json.loads(json.dumps(man)))
     net = build(A, spec, dev, a.seed)
+    sums = getattr(net, "reference_operator_onsite_sums", None)
+    if sums is not None:                                    # any maps and scales for the checks below, so that they see the sums;
+        some = torch.Generator().manual_seed(a.seed)        # the real ones follow when the training frames are known, or from
+        with torch.no_grad():                               # the checkpoint
+            for c in sums.carriers:
+                w = sums.weights[sums._name(c)]
+                w.copy_(torch.randn(w.shape, generator=some))
+                sums.scale(c).fill_(1.)
     opt = torch.optim.AdamW([dict(params=[q for m in parts for q in m.parameters()], family=name)
                              for name, parts in families(net).items()], lr=FLOOR, weight_decay=0., fused=dev.type == "cuda")
     emit("network", species=layout.species, shells=layout.shells, head=layout.mult, soc=next(iter(seen.values()))[1],
          device=str(dev), fast_kernels=fast, plain_because=why,
-         build_s=round(time.monotonic() - t0, 1), parameters=sum(q.numel() for g in opt.param_groups for q in g["params"]))
+         build_s=round(time.monotonic() - t0, 1), parameters=sum(q.numel() for g in opt.param_groups for q in g["params"]),
+         **({} if A.onsite is None else dict(onsite=onsite_carriers(A, net, layout))))
 
     set_mode(A, net, False, fast)
     frames, symmetric, failed, good = {}, [], {}, False     # good: a training frame has passed as it is
@@ -1100,6 +1236,22 @@ def main(argv=None):
             raise RuntimeError(f"{k}: by the map the blocks differ from the decoder's by {off[0]:.1e} of the largest, the network's "
                                f"carriers without the decoder's tables from those with them by {off[1]:.1e}")
         return f
+
+    later = []                                              # frames whose blocks on the atoms wait for another frame's map
+
+    def onsite(k, raw, frame=None):
+        """With --onsite-sums: is there more in the label's blocks on the atoms than the self loops and the sums hold? The products
+        of the residual head do not count: from finished networks they are known to give next to nothing of it."""
+        if not a.onsite_sums:
+            return
+        if not block_map.covers(raw) and (frame is None or not block_map.learn(net, raw, frame)):
+            later.append(k)
+            return
+        rest = block_map.onsite_rest(raw, A.onsite.self_loop_carriers(net.geometry_model.backbone) | set(() if sums is None else sums.carriers))
+        emit("onsite", frame=k, **{q[:-2] + "meV": 1e3 * v for q, v in rest.items()})
+        if 1e3 * rest["left_rms_eV"] > a.onsite_rest:
+            raise RuntimeError(f"{k}: the blocks on the atoms hold {1e3 * rest['left_rms_eV']:.2g} meV (RMS) in parts that neither the trunk's "
+                               "self loops nor sums over the neighbours have (magnetism? --onsite-rest sets the limit)")
     pairs, met, together = lambda k: {(z, y) for z in seen[k][0] for y in seen[k][0]}, set(), set()        # noqa: E731
     ids = train + held if man is None else man["structure_ids"] + man["holdout_ids"]
     count = min(a.check_frames, len(ids)) if a.norm == "shared" else len(ids)
@@ -1117,6 +1269,7 @@ def main(argv=None):
                 emit("labels", frame=k, label_partners_eV=raw.lack, cut=raw.cut)
             whole = None if a.loss == "sampled" and block_map.covers(raw) else Frame(A, net, layout, raw, spec, home)
             frames[k] = a.loss == "sampled" and drawn(k, raw, whole, done and k in man["symmetric_ids"]) or whole
+            onsite(k, raw, whole)
             continue
         whole = Frame(A, net, layout, raw, spec, home)
         own, moved, right = check(A, net, layout, raw, spec, dict(both=((.5, .3, .7), True)) if met else MOVES, whole.input)
@@ -1142,7 +1295,13 @@ def main(argv=None):
             if not a.keep_symmetric:
                 continue
         frames[k] = a.loss == "sampled" and drawn(k, raw, whole, moved is not None) or whole
+        onsite(k, raw, whole)
     whole = raw = right = None
+    again, later = later, []
+    for k in again:
+        onsite(k, read(a.root, k, metas[k], layout, a.cutoff))
+    if later:
+        emit("onsite", frames=later, note="no frame shows how their blocks on the atoms are decoded: their labels were not looked at")
     if cuts:
         emit("labels_cut", cutoff_A=a.cutoff, frames=len(cuts), worst={q: max(v[q] for v in cuts.values()) for q in (
              "largest_eV", "share_of_norm", "share_of_offsite_norm")}, note="the labels reach further than --cutoff: H beyond it is left out")
@@ -1159,6 +1318,11 @@ def main(argv=None):
              if held and not man["holdout_ids"] else None)
     train, held, total, warm = (man[k] for k in ("structure_ids", "holdout_ids", "updates", "warmup_updates"))
     n, limit = len(train), total if a.stop_after is None else min(a.stop_after, total)
+    if sums is not None and st is None:                     # of the frames trained on, those with exact symmetries left out
+        with torch.no_grad():
+            for w in sums.weights.values():
+                w.zero_()
+        sums.fit_scales([u.to(dev) for u in geometry(a.root, k, metas[k], layout, sums.reach)] for k in train)
     step, best = (0, None) if st is None else restore(a.resume, st, net, opt, plateau)
     if step > limit:
         raise ValueError(f"{a.resume} is at update {step}, past {limit}")
